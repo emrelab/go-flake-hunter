@@ -5,13 +5,16 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
@@ -63,6 +66,33 @@ func TestP24DistinctWriterChild(t *testing.T) {
 	}
 }
 
+// readPublished reads the document, tolerating the momentary access failure a
+// replace causes on Windows.
+//
+// The rename needs access that an open reader denies, and the reader's open in
+// turn can be refused while that replace is in flight: "The process cannot
+// access the file because it is being used by another process"
+// (ERROR_SHARING_VIOLATION). That is the mirror image of the writer's retry, not
+// a corrupt document — a real consumer (jq, an uploader) sees the same error and
+// reads again. busy reports that case so the caller can tell "not yet" apart
+// from "something is wrong with the content".
+func readPublished(path string) (data []byte, busy bool, err error) {
+	data, err = os.ReadFile(path)
+	if err == nil {
+		return data, false, nil
+	}
+	// Windows-only: 5 (ERROR_ACCESS_DENIED) and 32 (ERROR_SHARING_VIOLATION) both
+	// mean "a replace is in flight". On Unix these numbers are EIO/EPIPE and a
+	// read must never be retried for them.
+	if runtime.GOOS == "windows" {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && (errno == 5 || errno == 32) {
+			return nil, true, nil
+		}
+	}
+	return nil, false, err
+}
+
 // TestP24ConcurrentDistinctWritersPublishOneDocument runs four real processes
 // against one target file while a reader samples it, then asserts:
 //
@@ -100,6 +130,7 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 		mu         sync.Mutex
 		violations []string
 		reads      int
+		busyReads  int
 		stop       = make(chan struct{})
 		readerDone = make(chan struct{})
 	)
@@ -119,7 +150,7 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 				return
 			default:
 			}
-			data, err := os.ReadFile(target)
+			data, busy, err := readPublished(target)
 			if err != nil {
 				if os.IsNotExist(err) {
 					continue // nothing published yet
@@ -127,6 +158,15 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 				violate("read: %v", err)
 				continue
 			}
+			if busy {
+				// A replace is in flight; nothing was observed, so nothing is
+				// claimed about the document. Counted, not ignored.
+				mu.Lock()
+				busyReads++
+				mu.Unlock()
+				continue
+			}
+
 			mu.Lock()
 			reads++
 			mu.Unlock()
@@ -180,7 +220,7 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 	<-readerDone
 
 	mu.Lock()
-	gotReads, gotViolations := reads, append([]string(nil), violations...)
+	gotReads, gotBusy, gotViolations := reads, busyReads, append([]string(nil), violations...)
 	mu.Unlock()
 
 	if gotReads == 0 {
@@ -204,7 +244,8 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 	if owner == "" {
 		t.Fatalf("final document belongs to no single writer (%d bytes): %s", len(final), truncateForLog(final))
 	}
-	t.Logf("%d reads across %d rounds; final document is writer %s (%d bytes)", gotReads, rounds, owner, len(final))
+	t.Logf("%d reads (%d skipped as busy), %d rounds; final document is writer %s (%d bytes)",
+		gotReads, gotBusy, rounds, owner, len(final))
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
