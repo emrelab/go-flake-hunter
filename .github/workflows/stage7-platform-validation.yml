@@ -710,10 +710,19 @@ jobs:
           # broken, skipped; markdown: partial, flake gate, broken gate). Each run
           # is copied next to its own step before the next one can clobber it.
           act="$STAGE7_LOG_DIR/action"
-          json_report="$act/json/report.json"
-          clean_report="$act/clean/report.json"
-          partial_report="$act/partial/go-flake-hunter-report.markdown"
-          gate_report="$act/gate/go-flake-hunter-report.markdown"
+          # The action names the report after the format value, so resolve it
+          # instead of hardcoding a name that can drift.
+          pick() {
+            local f
+            for f in "$1"/go-flake-hunter-report.*; do
+              if [ -f "$f" ]; then echo "$f"; return 0; fi
+            done
+            return 1
+          }
+          json_report=$(pick "$act/json")
+          clean_report=$(pick "$act/clean")
+          partial_report=$(pick "$act/partial")
+          gate_report=$(pick "$act/gate")
 
           if [ -s "$json_report" ] && head -c 1 "$json_report" | grep -q '{' &&
              grep -q '"schema": "go-flake-hunter/v2"' "$json_report" &&
