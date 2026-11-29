@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
+	"github.com/emrelab/go-flake-hunter/internal/report"
 )
 
 // Windows can refuse a publish that Unix accepts.
@@ -147,8 +148,27 @@ func TestP7_1PublishWaitsForReaderToRelease(t *testing.T) {
 		release()
 	}()
 
+	// The document that must appear. Rendered by the same function the writer
+	// uses, so this compares bytes, not a substring I hoped was in there (the
+	// capsule id is not part of the SARIF body — the victim name is).
+	capsule := domain.Capsule{
+		ID: "gfh_p71wait", Schema: domain.SchemaVersion, Kind: domain.KindOrder,
+		Status: domain.StatusConfirmed,
+		Target: domain.Target{Package: "example.com/p71", Victim: "TestP71Wait"},
+		Witness: domain.Witness{Kind: domain.KindOrder,
+			Victim: domain.TestID{Package: "example.com/p71", Name: "TestP71Wait"}},
+	}
+	var rendered bytes.Buffer
+	if err := report.SARIF(&rendered, []domain.Capsule{capsule}, Version); err != nil {
+		t.Fatal(err)
+	}
+	want := rendered.Bytes()
+	if !bytes.Contains(want, []byte("TestP71Wait")) {
+		t.Fatal("the rendered document does not name the victim; the assertion would be vacuous")
+	}
+
 	start := time.Now()
-	err := writeSARIFSideFile(target, []domain.Capsule{{ID: "gfh_p71wait", Status: domain.StatusConfirmed}})
+	err := writeSARIFSideFile(target, []domain.Capsule{capsule})
 	elapsed := time.Since(start)
 	<-released
 	if err != nil {
@@ -162,8 +182,8 @@ func TestP7_1PublishWaitsForReaderToRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(final, []byte("gfh_p71wait")) {
-		t.Fatalf("the published document is not the new one: %s", final)
+	if !bytes.Equal(final, want) {
+		t.Fatalf("the published document is not the new one:\n got: %s\nwant: %s", final, want)
 	}
 	if names := leftovers(t, dir); len(names) != 0 {
 		t.Fatalf("a completed publish left temporary entries behind: %v", names)

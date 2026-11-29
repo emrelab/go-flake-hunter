@@ -282,7 +282,14 @@ jobs:
           # whose behaviour differs per OS. Verbose so a SKIP is visible instead of
           # silent, and recorded separately as evidence. The pattern is a Test
           # prefix match, so it also catches the distinct-writer SARIF test.
-          run_logged targeted go test -count=1 -v -timeout=20m \
+          # -p 1: one package at a time. This selection is heavier per package
+          # than the plain run (verbose, plus the compile/verify and TUI-summary
+          # tests), and on a 4-vCPU Intel runner the default package parallelism
+          # starved TestCompiledConcurrentRunsShareTheCache until its test2json
+          # child failed with no verdict (run 46294926365). The step exists to
+          # collect per-OS evidence, not to stress the scheduler: the concurrency
+          # that matters lives inside that test and still runs.
+          run_logged targeted go test -count=1 -p 1 -v -timeout=20m \
             -run 'Test(BinLease|BinCache|Compiled|P7_1|P23|P24|P25|SARIF|SideFile|ConcurrentSARIF|Cancellation|Deadline|Descendants|Process|Leak|Terminate|Windows|TUISummary|Minimize|AuditC1|AuditC2|AuditC3)' \
             ./internal/...
           record_skips "$STAGE7_LOG_DIR/targeted.log"
