@@ -181,7 +181,7 @@ type Step struct {
 	WrapParallel bool
 }
 
-// Witness is the minimal witness found.
+// Witness is the smallest set the search found and verified.
 type Witness struct {
 	Kind      Kind
 	Victim    TestID
@@ -433,6 +433,11 @@ Also checked: is there a `TestMain` (if so, it runs too since the harness is in 
 
 Cheapest hypothesis first. If a probe returns `ErrNotReproduced`, move on to the next.
 
+One exception: a probe that *measures* the test as SKIPPED (it did not run under the
+selected flags, typically `--short`) returns `domain.ErrTestSkipped`. The registry stops
+there: every later hypothesis would observe the same absence, and charging the budget for
+each of them turned a package of skipping tests into a "partial scan" of nothing.
+
 ```go
 type Probe interface {
 	Name() string
@@ -522,13 +527,20 @@ func (p Order) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.
 
 ### 7.3. ddmin + verification
 
-Classic ddmin, but **a non-deterministic predicate produces false minimality**. That's why the result is re-verified N times; if it cannot be verified, `ErrNotReproducible`.
+Classic ddmin. **A non-deterministic predicate produces false minimality**: a
+"no" from one observation says nothing about the next run, so a larger set can
+survive a drop that a rerun would have accepted. Re-verifying N times does not
+repair that — it bounds a different claim, that the published set itself
+reproduced N times. If it cannot be verified, `ErrNotReproducible`, and the k/n
+observation travels with the error so the report can say what was seen. The
+1-minimal claim therefore holds only for a deterministic predicate.
 
 ```go
 type Predicate func(ctx context.Context, subset []domain.TestID) (bool, error)
 
-// Minimize finds a 1-minimal set satisfying the predicate "victim fails when the
-// subset runs first", then re-verifies the result verify times.
+// Minimize finds a small set satisfying the predicate "victim fails when the
+// subset runs first" — 1-minimal only for a deterministic predicate — then
+// re-verifies the result verify times.
 func Minimize(ctx context.Context, cand []domain.TestID, pred Predicate, verify int) ([]domain.TestID, error) {
 	min, err := ddmin(ctx, cand, pred)
 	if err != nil { return nil, err }

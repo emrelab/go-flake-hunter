@@ -87,6 +87,8 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 	res := &Result{}
 	var refusal error // a probe that found the shape but cannot express it (#6)
 	var broken error  // a probe observed the victim failing alone
+	var skipped bool  // a probe measured a SKIP under its own run conditions
+	var measured bool // a probe ran the test and ruled its class out
 	for _, p := range r.probes {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -108,8 +110,25 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 		w, err := p.Probe(ctx, tgt, runner)
 		res.Tried = append(res.Tried, Attempt{Probe: p.Name(), Kind: p.Kind(), Err: err})
 		if err != nil {
+			// A witness returned alongside an error is measured evidence: the
+			// probe ran out of budget/cancel/time after observing k/n rounds.
+			// Keep the strongest one so the scanner can write it as suspected;
+			// the error still decides the exit code.
+			if w != nil && w.Verification != nil {
+				if res.Suspected == nil || w.Verification.Failures > res.Suspected.Verification.Failures {
+					res.Suspected = w
+				}
+			}
+			// A SKIP is a fact about the RunSpec this probe observed, not about
+			// the test under every condition: order and env run at -parallel=1,
+			// parallel uses its own width, and repeat uses the default. A test
+			// that skips at the default width can still fail at -parallel=1
+			// (measured). Record the skip and let the other conditions speak.
+			if errorsIs(err, domain.ErrTestSkipped) {
+				skipped = true
+				continue
+			}
 			if w != nil && w.Verification != nil && errorsIs(err, domain.ErrNotReproducible) {
-				res.Suspected = w
 				continue
 			}
 			if errorsIs(err, domain.ErrBrokenTest) {
@@ -122,6 +141,9 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 				continue
 			}
 			if isNotReproduced(err) {
+				// The probe observed a real run outcome (PASS/FAIL) and its
+				// class does not explain the flake.
+				measured = true
 				continue
 			}
 			// Preserve an unsupported shape while trying later hypotheses.
@@ -148,6 +170,13 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 	if refusal != nil {
 		return res, refusal
 	}
+	if skipped && !measured {
+		// Every applicable hypothesis saw a SKIP and none measured a PASS or
+		// FAIL: the test did not run under any condition this scan tested.
+		// This is the old "skipped" verdict, now earned instead of inferred
+		// from one probe's conditions.
+		return res, domain.Wrap(domain.ErrTestSkipped, "no hypothesis could observe the test")
+	}
 	return res, ErrNotReproduced
 }
 
@@ -167,6 +196,13 @@ func measuredStatus(res *domain.RunResult, name string) (domain.Status, bool) {
 	default:
 		return domain.StatusSkip, false
 	}
+}
+
+// skippedResult reports a measured SKIP: the run produced the test's terminal
+// event, but the test only called t.Skip. A missing terminal is NOT a skip —
+// a truncated stream must stay "incomplete", never "this test never runs".
+func skippedResult(res *domain.RunResult, name string, count int) bool {
+	return res != nil && res.Completed(name, count) && res.Status(name) == domain.StatusSkip
 }
 
 // runFor rejects a real run that lacks a terminal result for the probe's victim.

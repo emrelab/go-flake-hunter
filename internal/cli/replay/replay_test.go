@@ -175,6 +175,7 @@ func TestReproFromJSONLog(t *testing.T) {
 	log := `{"Action":"start","Package":"fixture/envdependent"}
 {"Action":"run","Package":"fixture/envdependent","Test":"TestDependsOnEnv"}
 {"Action":"fail","Package":"fixture/envdependent","Test":"TestDependsOnEnv"}
+{"Action":"fail","Package":"fixture/envdependent"}
 `
 	logFile := filepath.Join(t.TempDir(), "failure.json")
 	if err := os.WriteFile(logFile, []byte(log), 0o644); err != nil {
@@ -231,6 +232,14 @@ func TestReproFromJSONEdgeCases(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "cannot be resolved") {
 		t.Errorf("the unresolvable package must be named: %q", errOut)
+	}
+
+	f = write(t, `{"ImportPath":"broken.test","Action":"build-fail"}
+{"Action":"start","Package":"broken"}
+{"Action":"fail","Package":"broken","FailedBuild":"broken.test"}
+`)
+	if code, _, errOut := clitest.Run("repro", "--from-json", f); code != domain.ExitBuildFailed || !strings.Contains(errOut, "broken.test") {
+		t.Errorf("build log: code=%d want %d and build package (%s)", code, domain.ExitBuildFailed, errOut)
 	}
 }
 
@@ -469,5 +478,140 @@ func TestReplayRejectsVictimFailingInIsolation(t *testing.T) {
 	}
 	if !strings.Contains(errOut+out, "fails in isolation") {
 		t.Errorf("the verdict should name the isolation failure: %s%s", out, errOut)
+	}
+	if !strings.Contains(out, "0/2 completed (0 reproduced)") {
+		t.Errorf("replay must report zero completed rounds: %s", out)
+	}
+}
+
+func TestSkippedIsolationIsNotOrderEvidence(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	dir := clitest.FixtureDir(t, "order-basic")
+	store := t.TempDir()
+	code, out, errs := clitest.Run("repro", dir, "TestVictim", "--capsule-dir", store)
+	if code != domain.ExitOK || !strings.Contains(out, "confirmed") {
+		t.Fatalf("initial repro exit=%d\n%s%s", code, out, errs)
+	}
+	path := filepath.Join(dir, "checkout_test.go")
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(src), "func TestVictim(t *testing.T) {", `func TestVictim(t *testing.T) {
+	if seeded == 0 { t.Skip("requires seeded state") }`, 1)
+	if changed == string(src) {
+		t.Fatal("victim declaration not found in fixture")
+	}
+	if err := os.WriteFile(path, []byte(changed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, fast := range []string{"true", "false"} {
+		t.Run("hunt-fast="+fast, func(t *testing.T) {
+			newStore := t.TempDir()
+			code, out, errs := clitest.Run("repro", dir, "TestVictim", "--fast="+fast, "--capsule-dir", newStore)
+			ids, err := capsule.NewStore(newStore).List()
+			if code != domain.ExitNotReproduced || err != nil || len(ids) != 0 {
+				t.Fatalf("repro exit=%d, capsules=%v (%v)\n%s%s", code, ids, err, out, errs)
+			}
+		})
+	}
+	for _, args := range [][]string{{"replay", "-n", "1"}, {"compile", "--verify"}} {
+		t.Run(args[0], func(t *testing.T) {
+			code, out, errs := clitest.Run(append(args, "--capsule-dir", store, "--pkg", dir)...)
+			if code != domain.ExitPackageFailed || !strings.Contains(errs, "skipped in isolation") {
+				t.Fatalf("exit=%d, want incomplete isolation\n%s%s", code, out, errs)
+			}
+			if st := clitest.StoredVerifyStatus(t, store); st != "" {
+				t.Fatalf("unmeasured isolation recorded a verification: %s", st)
+			}
+		})
+	}
+}
+
+func TestReplayCountsOnlyCompletedEnvRounds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	dir := clitest.FixtureDir(t, "env-dependent")
+	store := t.TempDir()
+	t.Setenv("FIXTURE_MODE", "local")
+	code, out, errs := clitest.Run("repro", dir, "TestDependsOnEnv", "--capsule-dir", store)
+	if code != domain.ExitOK || !strings.Contains(out, "status       : confirmed") || !strings.Contains(out, "class        : env") {
+		t.Fatalf("initial repro exit=%d\n%s%s", code, out, errs)
+	}
+	src := `package envdependent
+import ("os"; "testing")
+func TestDependsOnEnv(t *testing.T) {
+	if os.Getenv("FIXTURE_MODE") != "ci" { return }
+	const marker = "replay-round"
+	if _, err := os.Stat(marker); err == nil {
+		t.Skip("second variant cannot run")
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("1"), 0600); err != nil { t.Fatal(err) }
+	t.Fatal("first variant failed")
+}`
+	if err := os.WriteFile(filepath.Join(dir, "env_test.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errs = clitest.Run("replay", "--capsule-dir", store, "--pkg", dir, "-n", "3", "--env", "FIXTURE_MODE=ci")
+	if code != domain.ExitPackageFailed || !strings.Contains(errs, "did not return a measured replay outcome") {
+		t.Fatalf("replay exit=%d, want incomplete second round\n%s%s", code, out, errs)
+	}
+	if !strings.Contains(out, "1/3 completed (1 reproduced)") {
+		t.Errorf("replay must report the single measured round: %s", out)
+	}
+}
+
+func TestEnvReplayComparesBothOutcomes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	dir := clitest.FixtureDir(t, "env-dependent")
+	const secondFailingValue = "fixture-ci-other"
+	src := `package envdependent
+import ("os"; "testing")
+func TestDependsOnEnv(t *testing.T) {
+	mode := os.Getenv("FIXTURE_MODE")
+	if mode == "skip" { t.Skip("missing prerequisite") }
+	if os.Getenv("FIXTURE_MODE") == "ci" || mode == "fixture-ci-other" { t.Fatal("CI mode failed") }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "env_test.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FIXTURE_MODE", "local")
+	for _, fast := range []string{"true", "false"} {
+		t.Run("hunt-fast="+fast, func(t *testing.T) {
+			store := t.TempDir()
+			code, out, errs := clitest.Run("repro", dir, "TestDependsOnEnv", "--fast="+fast, "--capsule-dir", store)
+			if code != domain.ExitOK || !strings.Contains(out, "status       : confirmed") || !strings.Contains(out, "class        : env") {
+				t.Fatalf("env repro exit=%d\n%s%s", code, out, errs)
+			}
+			for _, tc := range []struct {
+				name, baseline, variant string
+				code                    int
+				message                 string
+			}{
+				{"failing variant", "local", "ci", domain.ExitOK, "2/2 reproduced"},
+				{"passing variant", "ci", "local", domain.ExitOK, "2/2 reproduced"},
+				{"both fail", "ci", secondFailingValue, domain.ExitNotReproduced, "0/2 reproduced"},
+				{"same value", "ci", "ci", domain.ExitNotReproduced, "already set to the supplied value"},
+				{"variant skips", "ci", "skip", domain.ExitPackageFailed, "did not return a measured replay outcome"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Setenv("FIXTURE_MODE", tc.baseline)
+					code, out, errs := clitest.Run("replay", "--capsule-dir", store, "--pkg", dir,
+						"-n", "2", "--env", "FIXTURE_MODE="+tc.variant)
+					if code != tc.code || !strings.Contains(out+errs, tc.message) || strings.Contains(out+errs, secondFailingValue) {
+						t.Fatalf("replay exit=%d, want %d and %q with no env value\n%s%s", code, tc.code, tc.message, out, errs)
+					}
+				})
+			}
+		})
 	}
 }

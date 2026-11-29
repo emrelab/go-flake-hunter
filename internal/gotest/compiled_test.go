@@ -598,3 +598,100 @@ func TestExitZero(t *testing.T) { os.Exit(0) }
 		t.Fatalf("state=%s status=%v terminal=%d; want a completed failure", res.State, res.Status("TestExitZero"), res.Terminal["TestExitZero"])
 	}
 }
+
+// GOFLAGS can carry -exec, which runs every test binary through a wrapper (a
+// qemu runner, a sandbox, a shim that sets env). The compiled path executes the
+// binary directly, so it silently bypasses the wrapper: measured on one
+// package, fast mode reported a confirmed env flake where `go test` reports a
+// broken test. Parity wins, exactly as it does for the selection flags.
+func TestCompiledHonoursExecWrapperFromGOFLAGS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the wrapper is a shell script")
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module wrapped\n\ngo 1.21\n")
+	writeFile(t, filepath.Join(dir, "wrapped_test.go"), `package wrapped
+
+import (
+	"os"
+	"testing"
+)
+
+func TestWrapped(t *testing.T) {
+	if os.Getenv("GFH_WRAPPED") == "yes" {
+		t.Fatal("wrapper present")
+	}
+}
+`)
+	wrapper := filepath.Join(t.TempDir(), "wrapper")
+	writeFile(t, wrapper, "#!/bin/sh\nGFH_WRAPPED=yes exec \"$@\"\n")
+	if err := os.Chmod(wrapper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := domain.RunSpec{Package: dir, RunRegex: "^TestWrapped$", Count: 1, Timeout: 60 * time.Second}
+	for _, spelling := range []string{"-exec=", "--exec="} {
+		t.Run(spelling, func(t *testing.T) {
+			t.Setenv("GOFLAGS", spelling+wrapper)
+			slow, errSlow := (&Exec{}).Run(context.Background(), spec)
+			if errSlow != nil {
+				t.Fatalf("Exec: %v", errSlow)
+			}
+			if !slow.Failed("TestWrapped") {
+				t.Fatalf("the wrapper never reached the test binary: state=%s status=%v", slow.State, slow.Status("TestWrapped"))
+			}
+			fast, errFast := (&Compiled{Inner: &Exec{}}).Run(context.Background(), spec)
+			if (errSlow == nil) != (errFast == nil) {
+				t.Fatalf("error class diverged: slow=%v fast=%v", errSlow, errFast)
+			}
+			if slow.State != fast.State || slow.Status("TestWrapped") != fast.Status("TestWrapped") {
+				t.Errorf("engines disagree under GOFLAGS=%s: slow=%s/%v fast=%s/%v",
+					spelling, slow.State, slow.Status("TestWrapped"), fast.State, fast.Status("TestWrapped"))
+			}
+		})
+	}
+}
+
+func TestRunnerTimeoutDoesNotCompleteRepeat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test")
+	}
+	t.Setenv("GOFLAGS", "")
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module repeatdeadline\n\ngo 1.21\n")
+	writeFile(t, filepath.Join(dir, "deadline_test.go"), `package repeatdeadline
+
+import (
+	"testing"
+	"time"
+)
+
+var runs int
+
+func TestSlow(t *testing.T) {
+	runs++
+	if runs == 2 {
+		time.Sleep(time.Minute)
+	}
+}
+`)
+	spec := domain.RunSpec{Package: dir, RunRegex: "^TestSlow$", Count: 2, Timeout: time.Second}
+	for _, tc := range []struct {
+		name   string
+		runner Runner
+	}{
+		{"exec", &Exec{}},
+		{"compiled", &Compiled{Inner: &Exec{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := tc.runner.Run(t.Context(), spec)
+			if !errors.Is(err, domain.ErrIncomplete) || res == nil || res.State != domain.RunIncomplete ||
+				res.Completed("TestSlow", spec.Count) || res.Failed("TestSlow") {
+				t.Fatalf("timeout must leave the second round incomplete: result=%+v err=%v", res, err)
+			}
+		})
+	}
+}

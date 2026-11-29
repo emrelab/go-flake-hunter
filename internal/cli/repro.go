@@ -112,9 +112,12 @@ func reproFromJSON(ctx context.Context, fromJSON string, o huntOptions, out IO) 
 		return domain.Wrap(domain.ErrUsage, "could not read %s", fromJSON)
 	}
 
-	suspects, err := gotest.Failures(data)
-	if err != nil {
-		return err // ErrUsage: not a test2json log at all
+	suspects, logErr := gotest.Failures(data)
+	// A build failure and a package-level failure both leave the suspects
+	// usable (a mixed log keeps its named failures) and are reported at the
+	// end. Anything else — a truncated log, garbage — is answered immediately.
+	if logErr != nil && (len(suspects) == 0 || !deferredLogError(logErr)) {
+		return logErr
 	}
 	if len(suspects) == 0 {
 		_, _ = fmt.Fprintln(out.Stderr, "the log has no failing tests: nothing to reproduce")
@@ -164,7 +167,17 @@ func reproFromJSON(ctx context.Context, fromJSON string, o huntOptions, out IO) 
 	if runErr != nil {
 		return runErr
 	}
+	if logErr != nil {
+		return logErr
+	}
 	return s.outcome(true)
+}
+
+// deferredLogError reports whether the log's own verdict must wait until the
+// suspects are processed: a build or package failure leaves the named suspect
+// list usable, so the run answers both questions.
+func deferredLogError(err error) bool {
+	return errors.Is(err, domain.ErrBuildFailed) || errors.Is(err, domain.ErrPackageFailed)
 }
 
 func resolveCheckoutDirs(ctx context.Context, root string, tags ...string) (map[string]string, error) {

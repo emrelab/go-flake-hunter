@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -35,7 +36,7 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	fs.SetOutput(out.Stderr)
 	fs.IntVar(&n, "n", 5, "how many times to run")
-	fs.StringVar(&envKV, "env", "", "KEY=VALUE for env flakes (the capsule does not store the value)")
+	fs.StringVar(&envKV, "env", "", "KEY=VALUE to compare with the current environment (the capsule does not store the value)")
 	fs.StringVar(&dir, "capsule-dir", "", "capsule directory (default .go-flake-hunter)")
 	fs.StringVar(&pkgArg, "pkg", "", "package directory (default: resolve the capsule package in this checkout)")
 	fs.StringVar(&polluterArg, "polluter-pkg", "", "polluter package directory (cross-binary capsules; default: resolve the polluter package in this checkout)")
@@ -64,7 +65,6 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 	// The value never lives in the capsule, so the printed reproduce command
 	// carries a placeholder. Replaying with the placeholder is not a run: it
 	// reads as "never reproduced — stale capsule", a false diagnosis.
-	var envValue string
 	if c.Kind == domain.KindEnv {
 		key, value, ok := strings.Cut(envKV, "=")
 		if !ok || !slices.Contains(c.Witness.EnvDiff, key) {
@@ -75,7 +75,9 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 			return domain.Wrap(domain.ErrUsage,
 				"--env carries the redaction placeholder; supply the real value for %s", key)
 		}
-		envValue = envKV
+		if current, set := os.LookupEnv(key); set && current == value {
+			return domain.Wrap(domain.ErrNotReproduced, "%s is already set to the supplied value; provide a different value to compare", key)
+		}
 	}
 
 	pkgDir, f, err := replayTarget(ctx, pkgArg, c)
@@ -103,8 +105,7 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 	}
 	switch c.Kind {
 	case domain.KindEnv:
-		// The value is not in the capsule and never will be: the user provides it.
-		spec.Env = []string{envValue}
+		// Keep the inherited environment for the control run.
 	case domain.KindRepeat:
 		spec.RunRegex = "^" + c.Witness.Victim.Name + "$"
 		spec.Count = replayRepeatCount(c)
@@ -129,7 +130,7 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 	// an old repeat capsule into "deterministic" and compile --verify into
 	// "verified".)
 	var firstErr error
-	if c.Kind != domain.KindEnv && !c.Witness.CrossBinary && !c.Witness.CrossClause {
+	if c.Kind != domain.KindEnv {
 		iso := domain.RunSpec{
 			Package:  pkgDir,
 			RunRegex: "^" + c.Witness.Victim.Name + "$",
@@ -137,19 +138,21 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 			Parallel: 1,
 			Short:    spec.Short,
 			Tags:     spec.Tags,
+			Race:     spec.Race,
 		}
-		res, err := runner.Run(ctx, iso)
-		switch {
-		case err != nil:
-			firstErr = err
-		case res.BuildFailed:
-			firstErr = buildFailure(pkgDir, res)
-		case res.Failed(c.Witness.Victim.Name):
-			firstErr = domain.Wrap(domain.ErrNotReproducible,
-				"%s fails in isolation; the recorded witness does not explain this failure", c.Witness.Victim.Name)
-		}
+		firstErr = requireIsolatedPass(ctx, runner, iso, c.Witness.Victim.Name)
 	}
-	outcome := func() (bool, error) {
+	runVictim := func(spec domain.RunSpec) (bool, error) {
+		res, err := runner.Run(ctx, spec)
+		if err != nil {
+			return false, err
+		}
+		if res.BuildFailed {
+			return false, buildFailure(pkgDir, res)
+		}
+		return replayVictimFailed(res, c.Witness.Victim.Name, spec.Count)
+	}
+	outcome := func(_ int) (bool, error) {
 		if c.Witness.CrossClause {
 			res, err := runner.Run(ctx, spec)
 			if err != nil {
@@ -158,18 +161,28 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 			if res.BuildFailed {
 				return false, buildFailure(pkgDir, res)
 			}
-			return res.Failed(c.Witness.Victim.Name), nil
+			for _, polluter := range c.Witness.Polluters {
+				if !res.Completed(polluter.Name, 1) {
+					return false, domain.Wrap(domain.ErrIncomplete, "polluter %s did not run", polluter.Name)
+				}
+				if res.Status(polluter.Name) == domain.StatusSkip {
+					return false, domain.Wrap(domain.ErrIncomplete, "polluter %s skipped; the pollution step did not run", polluter.Name)
+				}
+			}
+			return replayVictimFailed(res, c.Witness.Victim.Name, spec.Count)
 		}
 		switch c.Kind {
-		case domain.KindEnv, domain.KindRepeat:
-			res, err := runner.Run(ctx, spec)
+		case domain.KindEnv:
+			baselineFailed, err := runVictim(spec)
 			if err != nil {
 				return false, err
 			}
-			if res.BuildFailed {
-				return false, buildFailure(pkgDir, res)
-			}
-			return res.Failed(c.Witness.Victim.Name), nil
+			variant := spec
+			variant.Env = []string{envKV}
+			variantFailed, err := runVictim(variant)
+			return err == nil && baselineFailed != variantFailed, err
+		case domain.KindRepeat:
+			return runVictim(spec)
 		default:
 			// Witness chain: the verdict is in the subtest, not the parent test.
 			ctx, unlock, lerr := policy.Locked(ctx, pkgDir)
@@ -195,28 +208,21 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 				// "stale capsule" line here told the user their flake was gone.
 				return false, buildFailure(pkgDir, res)
 			}
-			return res.Failed(domain.WitnessSubtest(fn, c.Witness.Victim.Name)), nil
+			if err := requirePollutersRan(res, fn, c.Witness.Steps); err != nil {
+				return false, err
+			}
+			return replayVictimFailed(res, domain.WitnessSubtest(fn, c.Witness.Victim.Name), spec.Count)
 		}
 	}
 
-	var failed int
-	for i := 0; i < n && firstErr == nil; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		ok, err := outcome()
-		if err != nil {
-			firstErr = err
-			break
-		}
-		if ok {
-			failed++
-		}
+	var failed, completed int
+	if firstErr == nil {
+		failed, completed, firstErr = replayRounds(ctx, n, outcome)
 	}
 
 	_, _ = fmt.Fprintf(out.Stdout, "\ncapsule: %s (%s)\n", c.ID, c.Kind)
 	_, _ = fmt.Fprintf(out.Stdout, "victim : %s\n", c.Witness.Victim.Name)
-	_, _ = fmt.Fprintf(out.Stdout, "run    : %d/%d reproduced\n", failed, n)
+	_, _ = fmt.Fprintf(out.Stdout, "run    : %s\n", replayRoundSummary(failed, completed, n))
 
 	// An interrupted replay has no verdict. Without this the run fell through to
 	// "0/N reproduced → the flake may already be fixed", i.e. a build error read
@@ -230,17 +236,101 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 		return firstErr
 	}
 
+	_, _ = fmt.Fprintf(out.Stdout, "rounds : %d/%d completed\n", completed, n)
 	switch {
 	case failed == n && n > 0:
 		_, _ = fmt.Fprintln(out.Stdout, "result : deterministic")
 		return nil
 	case failed == 0:
+		if c.Kind == domain.KindEnv {
+			_, _ = fmt.Fprintln(out.Stdout, "result : the environment comparison did not change the test outcome")
+			return domain.ErrNotReproduced
+		}
 		_, _ = fmt.Fprintln(out.Stdout, "result : never reproduced — the flake may already be fixed (stale capsule)")
 		return domain.ErrNotReproduced
 	default:
 		_, _ = fmt.Fprintf(out.Stdout, "result : flaky (%d/%d) — probabilistic\n", failed, n)
 		return domain.Wrap(domain.ErrNotReproducible, "reproduced in %d/%d runs", failed, n)
 	}
+}
+
+func replayRounds(ctx context.Context, n int, outcome func(int) (bool, error)) (failed, completed int, err error) {
+	for completed < n {
+		if err := ctx.Err(); err != nil {
+			return failed, completed, err
+		}
+		reproduced, err := outcome(completed)
+		if err != nil {
+			return failed, completed, err
+		}
+		completed++
+		if reproduced {
+			failed++
+		}
+	}
+	return failed, completed, nil
+}
+
+func replayRoundSummary(failed, completed, requested int) string {
+	if completed == requested {
+		return fmt.Sprintf("%d/%d reproduced", failed, completed)
+	}
+	return fmt.Sprintf("%d/%d completed (%d reproduced)", completed, requested, failed)
+}
+
+func requireIsolatedPass(ctx context.Context, runner gotest.Runner, spec domain.RunSpec, victim string) error {
+	res, err := runner.Run(ctx, spec)
+	if err != nil {
+		return err
+	}
+	if res.BuildFailed {
+		return buildFailure(spec.Package, res)
+	}
+	if !res.Completed(victim, 1) {
+		return domain.Wrap(domain.ErrIncomplete, "%s did not run in isolation", victim)
+	}
+	if res.Failed(victim) {
+		return domain.Wrap(domain.ErrNotReproducible,
+			"%s fails in isolation; the recorded witness does not explain this failure", victim)
+	}
+	if !res.Passed(victim) {
+		return domain.Wrap(domain.ErrIncomplete, "%s skipped in isolation", victim)
+	}
+	return nil
+}
+
+func replayVictimFailed(res *domain.RunResult, name string, count int) (bool, error) {
+	if !res.Completed(name, count) || res.Status(name) == domain.StatusSkip {
+		return false, domain.Wrap(domain.ErrIncomplete, "%s did not return a measured replay outcome", name)
+	}
+	return res.Failed(name), nil
+}
+
+// requirePollutersRan rejects a round whose required polluter steps produced a
+// terminal event without running. A skipped polluter emits a terminal event, so
+// Completed alone counted the round; the victim was then judged without the
+// pollution the witness claims (Codex final audit, P1-3).
+//
+// fn is the witness function for a generated chain (subtest names are
+// "<fn>/polluter/TestX"); cross-clause and cross-binary witnesses run the
+// polluters as top-level tests, so fn is empty there.
+func requirePollutersRan(res *domain.RunResult, fn string, steps []domain.Step) error {
+	for _, step := range steps {
+		if !strings.HasPrefix(step.Label, domain.StepLabelPolluter) {
+			continue
+		}
+		name := step.Func()
+		if fn != "" {
+			name = fn + "/" + step.Label
+		}
+		if !res.Completed(name, 1) {
+			return domain.Wrap(domain.ErrIncomplete, "polluter %s did not run", step.Func())
+		}
+		if res.Status(name) == domain.StatusSkip {
+			return domain.Wrap(domain.ErrIncomplete, "polluter %s skipped; the pollution step did not run", step.Func())
+		}
+	}
+	return nil
 }
 
 // installForKind writes the witness with the template its class needs.
@@ -314,7 +404,7 @@ func replayTarget(ctx context.Context, pkgArg string, c domain.Capsule) (string,
 	return dir, f, nil
 }
 
-// replayCross replays a two-process witness (#6): stage 1 runs the shrunk
+// replayCross checks isolation, then replays a two-process witness (#6): stage 1 runs the shrunk
 // polluters in the polluter package, stage 2 runs the victim alone. Failed
 // means the VICTIM failed in stage 2 — the polluter suite failing for its own
 // reasons is not evidence about this flake.
@@ -356,10 +446,16 @@ func replayCross(ctx context.Context, c domain.Capsule, pkgArg string, n int, po
 	}
 	defer unlock()
 	runner := &gotest.Exec{}
-	var failed int
-	for i := 0; i < n; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
+	outcome := func(i int) (bool, error) {
+		victim := domain.RunSpec{
+			Package:  victimDir,
+			RunRegex: "^" + regexp.QuoteMeta(c.Witness.Victim.Name) + "$",
+			Count:    1, Parallel: 1,
+			Short: c.Witness.Flags.Short, Tags: c.Witness.Flags.Tags,
+			Race: c.Witness.Flags.Race,
+		}
+		if err := requireIsolatedPass(ctx, runner, victim, c.Witness.Victim.Name); err != nil {
+			return false, err
 		}
 		res1, err := runner.Run(ctx, domain.RunSpec{
 			Package:  polluterDir,
@@ -369,37 +465,42 @@ func replayCross(ctx context.Context, c domain.Capsule, pkgArg string, n int, po
 			Source: fmt.Sprintf("replay-cross/%d/1", i),
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
 		if res1.BuildFailed {
-			return domain.Wrap(domain.ErrBuildFailed, "polluter package %s does not build", polluterDir)
+			return false, domain.Wrap(domain.ErrBuildFailed, "polluter package %s does not build", polluterDir)
 		}
 		if res1.ExitCode != 0 {
-			return domain.Wrap(domain.ErrNotReproduced, "polluter stage failed; victim stage was not run")
+			// The polluter stage is part of the witness: a failing setup step
+			// means the victim stage was never reached, so the round has no
+			// verdict. ErrNotReproduced here read as "the flake is fixed" and
+			// turned the CI gate green.
+			return false, domain.Wrap(domain.ErrIncomplete, "polluter stage failed; victim stage was not run")
 		}
-		res2, err := runner.Run(ctx, domain.RunSpec{
-			Package:  victimDir,
-			RunRegex: "^" + regexp.QuoteMeta(c.Witness.Victim.Name) + "$",
-			Count:    1, Parallel: 1,
-			Short: c.Witness.Flags.Short, Tags: c.Witness.Flags.Tags,
-			Race:   c.Witness.Flags.Race,
-			Source: fmt.Sprintf("replay-cross/%d/2", i),
-		})
+		if err := requirePollutersRan(res1, "", c.Witness.Steps); err != nil {
+			return false, err
+		}
+		victim.Source = fmt.Sprintf("replay-cross/%d/2", i)
+		res2, err := runner.Run(ctx, victim)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if res2.BuildFailed {
-			return domain.Wrap(domain.ErrBuildFailed, "victim package %s does not build", victimDir)
+			return false, domain.Wrap(domain.ErrBuildFailed, "victim package %s does not build", victimDir)
 		}
-		if res2.Failed(c.Witness.Victim.Name) {
-			failed++
-		}
+		return replayVictimFailed(res2, c.Witness.Victim.Name, victim.Count)
 	}
+	failed, completed, err := replayRounds(ctx, n, outcome)
 
 	_, _ = fmt.Fprintf(out.Stdout, "\ncapsule  : %s (%s, cross-binary)\n", c.ID, c.Kind)
 	_, _ = fmt.Fprintf(out.Stdout, "victim   : %s\n", c.Witness.Victim.Name)
 	_, _ = fmt.Fprintf(out.Stdout, "polluter : %s (%s)\n", strings.Join(names, ", "), polluterDir)
-	_, _ = fmt.Fprintf(out.Stdout, "run      : %d/%d reproduced\n", failed, n)
+	_, _ = fmt.Fprintf(out.Stdout, "run      : %s\n", replayRoundSummary(failed, completed, n))
+	if err != nil {
+		_, _ = fmt.Fprintf(out.Stdout, "result   : %v\n", err)
+		return err
+	}
+	_, _ = fmt.Fprintf(out.Stdout, "rounds   : %d/%d completed\n", completed, n)
 	if failed == n && n > 0 {
 		_, _ = fmt.Fprintln(out.Stdout, "result   : deterministic")
 		return nil

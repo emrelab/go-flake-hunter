@@ -3,6 +3,7 @@ package gotest
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -161,48 +162,108 @@ func parseEvents(data []byte, spec domain.RunSpec, exitCode int, elapsed time.Du
 // A line that is not JSON is skipped (build noise around the stream); an input
 // with NO JSON records at all is an error, because "the file is not a test2json
 // log" must never read as "the log had no failures".
+// A complete log with a build failure can still supply suspects from other packages.
 func Failures(data []byte) ([]domain.TestID, error) {
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
-	seen := map[string]bool{}
+	seen := map[domain.TestID]bool{}
+	pending := map[string]map[string]int{}
+	legacyBuildFailure := map[string]bool{}
+	testsObserved := map[string]bool{}
+	// A package-level fail (TestMain exiting non-zero, a panic in the suite
+	// harness) is a verdict of its own. It is NOT a build failure, and when no
+	// named test failed it is not "nothing to reproduce" either (measured: a
+	// TestMain exit made `repro --from-json` report exit 3 about a log that
+	// records a failure).
+	packageFailed := map[string]bool{}
+	namedFailed := map[string]bool{}
+	tail := bytes.TrimSpace(data[bytes.LastIndexByte(data, '\n')+1:])
 	anyRecord := false
-	started, terminal := 0, 0
+	var failedBuild string
 	var out []domain.TestID
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
-		var ev event
+		var ev struct {
+			event
+			ImportPath  string `json:"ImportPath"`
+			FailedBuild string `json:"FailedBuild"`
+		}
 		if err := json.Unmarshal(line, &ev); err != nil {
+			if bytes.Equal(line, tail) && err.Error() == "unexpected end of JSON input" {
+				return nil, domain.Wrap(domain.ErrUsage, "the test log is truncated: partial JSON record")
+			}
 			continue
 		}
-		// A JSON object is not necessarily a test2json record: `{}` unmarshals
-		// fine and would otherwise count as evidence that the log is valid.
-		if !knownAction(ev.Action) {
-			continue
+		open := pending[ev.Package]
+		if ev.Test != "" {
+			testsObserved[ev.Package] = true
 		}
-		anyRecord = true
 		switch ev.Action {
-		case "run":
-			started++
-		case "pass", "fail", "skip":
-			terminal++
-		}
-		if ev.Action != "fail" || ev.Test == "" {
-			continue // package-level fails are build/setup failures: no test to repro
-		}
-		name := ev.Test
-		if i := strings.Index(name, "/"); i >= 0 {
-			name = name[:i]
-		}
-		key := ev.Package + "\x00" + name
-		if seen[key] {
+		case "start", "run":
+			anyRecord = true
+			if open == nil {
+				open = make(map[string]int)
+				pending[ev.Package] = open
+			}
+			open[ev.Test]++
+			continue
+		case "build-fail":
+			anyRecord = true
+			failedBuild = cmp.Or(failedBuild, ev.ImportPath, ev.Package, "unknown package")
+			continue
+		case "output":
+			if ev.Test == "" && ev.Package != "" {
+				if line := strings.TrimSpace(ev.Output); line == "FAIL\t"+ev.Package+" [build failed]" ||
+					line == "FAIL\t"+ev.Package+" [setup failed]" {
+					legacyBuildFailure[ev.Package] = true
+				}
+			}
+			continue
+		case "pass", "fail", "skip", "bench":
+			anyRecord = true
+			if open[ev.Test] == 1 {
+				delete(open, ev.Test)
+			} else if open[ev.Test] > 1 {
+				open[ev.Test]--
+			}
+		default:
 			continue
 		}
-		seen[key] = true
-		out = append(out, domain.TestID{Package: ev.Package, Name: name})
+		if ev.Test == "" {
+			// Go may emit only the package terminal for successful benchmarks.
+			for name := range open {
+				if strings.HasPrefix(name, "Benchmark") {
+					delete(open, name)
+				}
+			}
+			if ev.Action == "fail" && failedBuild == "" {
+				failedBuild = ev.FailedBuild
+				if failedBuild == "" && legacyBuildFailure[ev.Package] && !testsObserved[ev.Package] {
+					failedBuild = ev.Package
+				}
+				if failedBuild == "" {
+					packageFailed[ev.Package] = true
+				}
+			}
+			delete(legacyBuildFailure, ev.Package)
+			delete(testsObserved, ev.Package)
+			continue
+		}
+		if ev.Action != "fail" {
+			continue
+		}
+		namedFailed[ev.Package] = true
+		name, _, _ := strings.Cut(ev.Test, "/")
+		id := domain.TestID{Package: ev.Package, Name: name}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("%w: json stream: %v (a single line over 8 MiB cannot be parsed; split or filter the log)", domain.ErrUsage, err)
@@ -210,11 +271,20 @@ func Failures(data []byte) ([]domain.TestID, error) {
 	if !anyRecord {
 		return nil, fmt.Errorf("%w: no test2json records found", domain.ErrUsage)
 	}
-	// A test that started and never reported a terminal event is a truncated or
-	// timed-out stream, not a clean log. Reading it as "no failures" tells CI
-	// its evidence is empty when the run was cut short.
-	if started > terminal {
-		return nil, fmt.Errorf("%w: log ends with %d started test(s) and no result; the stream is truncated", domain.ErrUsage, started-terminal)
+	var missing string
+	for pkg, tests := range pending {
+		for test := range tests {
+			name := (domain.TestID{Package: pkg, Name: test}).String()
+			if test == "" {
+				name = fmt.Sprintf("package %q", pkg)
+			}
+			if missing == "" || name < missing {
+				missing = name
+			}
+		}
+	}
+	if missing != "" {
+		return nil, domain.Wrap(domain.ErrUsage, "the test log is truncated: missing terminal event for %s", missing)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Package != out[j].Package {
@@ -222,17 +292,25 @@ func Failures(data []byte) ([]domain.TestID, error) {
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out, nil
-}
-
-// knownAction lists the actions test2json emits. Anything else is not evidence
-// that the input is a test log.
-func knownAction(action string) bool {
-	switch action {
-	case "run", "pause", "cont", "pass", "bench", "fail", "output", "skip", "start":
-		return true
+	if failedBuild != "" {
+		return out, domain.Wrap(domain.ErrBuildFailed, "the test log records a build failure for %s", failedBuild)
 	}
-	return false
+	// A package whose terminal fail has no failing named test did not fail
+	// through a test: the suite harness did (TestMain exit, a panic outside a
+	// test). Reporting "no failing tests" here is how a CI artifact with a real
+	// failure was rejected as empty.
+	var failedPackages []string
+	for pkg := range packageFailed {
+		if !namedFailed[pkg] {
+			failedPackages = append(failedPackages, pkg)
+		}
+	}
+	sort.Strings(failedPackages)
+	if len(failedPackages) > 0 {
+		return out, domain.Wrap(domain.ErrPackageFailed,
+			"the test log records a package-level failure for %s", strings.Join(failedPackages, ", "))
+	}
+	return out, nil
 }
 
 func statusOf(action string) domain.Status {

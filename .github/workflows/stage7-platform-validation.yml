@@ -1,0 +1,828 @@
+# Stage 7: real runtime verification on GitHub-hosted runners.
+#
+# Scope: five OS/arch targets x two Go toolchains = ten independent jobs. Every
+# job measures the machine it landed on instead of trusting the runner label, and
+# keeps its raw logs plus the action's own artifacts so a result can be re-read.
+#
+# Trigger: this branch only. The workflow cannot exist on main (it is a
+# validation harness, not project CI), so workflow_dispatch would not be
+# available - a dispatch entry point only works once the file is on the default
+# branch. Pushing the branch is the trigger, and nothing else in the repository
+# listens to it (ci/nightly/pages/release watch main, v* tags, PRs and a cron).
+on:
+  push:
+    branches: [ci/stage7-platform-validation]
+
+permissions:
+  contents: read
+
+env:
+  # A silent toolchain download would make "Go 1.26.11 verified" untrue.
+  GOTOOLCHAIN: local
+
+concurrency:
+  group: stage7-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  platform:
+    name: ${{ matrix.label }} go${{ matrix.go }}
+    runs-on: ${{ matrix.os }}
+    # Measured headroom: the race suite is the slowest part on 4 vCPU. A timeout
+    # that is too tight turns a slow runner into a false failure, and a timeout
+    # is reported as a failure - never as a pass.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: linux-amd64,   os: ubuntu-24.04,     go: '1.26.11', target_os: linux,   target_arch: amd64, action: 'true'}
+          - {label: linux-amd64,   os: ubuntu-24.04,     go: '1.27.4',  target_os: linux,   target_arch: amd64, action: 'false'}
+          - {label: linux-arm64,   os: ubuntu-24.04-arm, go: '1.26.11', target_os: linux,   target_arch: arm64, action: 'true'}
+          - {label: linux-arm64,   os: ubuntu-24.04-arm, go: '1.27.4',  target_os: linux,   target_arch: arm64, action: 'false'}
+          - {label: windows-amd64, os: windows-2025,     go: '1.26.11', target_os: windows, target_arch: amd64, action: 'true'}
+          - {label: windows-amd64, os: windows-2025,     go: '1.27.4',  target_os: windows, target_arch: amd64, action: 'false'}
+          - {label: darwin-amd64,  os: macos-15-intel,   go: '1.26.11', target_os: darwin,  target_arch: amd64, action: 'true'}
+          - {label: darwin-amd64,  os: macos-15-intel,   go: '1.27.4',  target_os: darwin,  target_arch: amd64, action: 'false'}
+          - {label: darwin-arm64,  os: macos-15,         go: '1.26.11', target_os: darwin,  target_arch: arm64, action: 'true'}
+          - {label: darwin-arm64,  os: macos-15,         go: '1.27.4',  target_os: darwin,  target_arch: arm64, action: 'false'}
+    defaults:
+      run:
+        shell: bash
+    env:
+      GO_WANT: ${{ matrix.go }}
+      TARGET: ${{ matrix.target_os }}/${{ matrix.target_arch }}
+      GOFLAGS: ''
+    steps:
+      # core.autocrlf=false at checkout: Windows images ship it true, and a CRLF
+      # working tree would break the source manifest and make gofmt flag every
+      # file. GIT_CONFIG_* outranks the image's system gitconfig.
+      # persist-credentials=false: nothing here pushes or calls the API, so the
+      # token does not belong in the working tree's git config.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          # No dependencies, so no module cache is worth restoring (and v7's
+          # default cache looks for a go.sum this module does not have).
+          cache: false
+
+      # ------------------------------------------------------------------
+      # Gate 1: measure the machine and the toolchain. A failure here stops the
+      # job before any test runs: evidence gathered on the wrong architecture or
+      # the wrong toolchain is worse than no evidence.
+      # ------------------------------------------------------------------
+      - name: preflight - measure this machine, do not trust the label
+        run: |
+          set -uo pipefail
+          PRE="$RUNNER_TEMP/stage7-preflight"
+          mkdir -p "$PRE"
+          {
+            echo "commit:            $GITHUB_SHA"
+            echo "runner label:      ${{ matrix.os }}"
+            echo "RUNNER_OS:         $RUNNER_OS"
+            echo "RUNNER_ARCH:       $RUNNER_ARCH"
+            echo "matrix target:     $TARGET"
+            echo "kernel:            $(uname -s 2>/dev/null || echo n/a) $(uname -m 2>/dev/null || echo n/a)"
+            echo "go version:        $(go version)"
+            echo "GOVERSION:         $(go env GOVERSION)"
+            echo "GOOS/GOARCH:       $(go env GOOS)/$(go env GOARCH)"
+            echo "GOHOSTOS/HOSTARCH: $(go env GOHOSTOS)/$(go env GOHOSTARCH)"
+            echo "CGO_ENABLED:       $(go env CGO_ENABLED)"
+            echo "CC:                $(go env CC)"
+            for cc in cc gcc clang; do
+              if command -v "$cc" >/dev/null 2>&1; then echo "compiler $cc: $("$cc" --version 2>&1 | head -1)"; fi
+            done
+          } | tee "$PRE/preflight.log"
+
+          got=$(go version | awk '{print $3}')
+          if [ "$got" != "go${GO_WANT}" ]; then echo "PREFLIGHT FAIL: go version $got, want go${GO_WANT}"; exit 90; fi
+
+          goos=$(go env GOOS); goarch=$(go env GOARCH)
+          gohost=$(go env GOHOSTOS); gohostarch=$(go env GOHOSTARCH)
+          if [ "$gohost" != "$goos" ] || [ "$gohostarch" != "$goarch" ]; then
+            echo "PREFLIGHT FAIL: not a native run ($gohost/$gohostarch -> $goos/$goarch)"; exit 91
+          fi
+          if [ "$goos/$goarch" != "$TARGET" ]; then echo "PREFLIGHT FAIL: measured $goos/$goarch, matrix says $TARGET"; exit 92; fi
+
+          case "$goarch" in
+            amd64) if [ "$RUNNER_ARCH" != "X64" ]; then echo "PREFLIGHT FAIL: RUNNER_ARCH=$RUNNER_ARCH for $goarch"; exit 93; fi ;;
+            arm64) if [ "$RUNNER_ARCH" != "ARM64" ]; then echo "PREFLIGHT FAIL: RUNNER_ARCH=$RUNNER_ARCH for $goarch"; exit 93; fi ;;
+          esac
+
+          # The race detector needs cgo. If it is off, this job cannot produce
+          # the result it claims to produce - that is a failure, not a skip.
+          cgo=$(go env CGO_ENABLED)
+          if [ "$cgo" != "1" ]; then echo "PREFLIGHT FAIL: CGO_ENABLED=$cgo; -race cannot run and a skip is not a pass"; exit 94; fi
+          cc=$(go env CC)
+          if ! command -v "$cc" >/dev/null 2>&1; then echo "PREFLIGHT FAIL: CC=$cc not found; -race cannot run"; exit 95; fi
+
+          echo "preflight ok: $got on $goos/$goarch, CGO_ENABLED=$cgo, CC=$cc"
+
+      # ------------------------------------------------------------------
+      # Gate 2: the checkout must be exactly the verified source set.
+      # ------------------------------------------------------------------
+      - name: verify source manifest
+        run: |
+          set -uo pipefail
+          PRE="$RUNNER_TEMP/stage7-preflight"
+          manifest=.github/stage7-source-manifest.sha256
+          if [ ! -f "$manifest" ]; then echo "MANIFEST FAIL: $manifest missing"; exit 96; fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            if ! sha256sum -c --quiet "$manifest"; then echo "MANIFEST FAIL: content mismatch"; exit 97; fi
+          else
+            # macOS images carry shasum, not coreutils' sha256sum.
+            if ! shasum -a 256 -c "$manifest" > "$PRE/manifest.log" 2>&1; then
+              grep -v ': OK$' "$PRE/manifest.log" || true
+              echo "MANIFEST FAIL: content mismatch"
+              exit 97
+            fi
+          fi
+
+          # Contents alone are not enough: a file missing from the checkout, or an
+          # extra tracked file, must also fail. The manifest's paths ARE the
+          # expected set, so compare them against the tracked index.
+          awk '{ i = index($0, "  "); print substr($0, i + 2) }' "$manifest" | sort > "$PRE/expected.set"
+          git ls-files -z | tr '\0' '\n' | grep -v -x -e '.github/stage7-source-manifest.sha256' | sort > "$PRE/actual.set"
+          if ! diff -u "$PRE/expected.set" "$PRE/actual.set" > "$PRE/manifest-set.log"; then
+            echo "MANIFEST FAIL: the checkout file set differs from the manifest"
+            head -40 "$PRE/manifest-set.log"
+            exit 98
+          fi
+
+          # No CRLF in the index: a normalized checkout would corrupt fixtures and
+          # diffs, and checkout is configured to prevent it.
+          if git ls-files --eol | grep -E '^i/(crlf|mixed)' > "$PRE/eol.log"; then
+            echo "MANIFEST FAIL: CRLF line endings in the index"
+            head -20 "$PRE/eol.log"
+            exit 99
+          fi
+
+          echo "manifest ok: $(wc -l < "$manifest") files, contents + set + line endings"
+          mkdir -p "$RUNNER_TEMP/stage7-logs"
+          cp "$PRE/preflight.log" "$RUNNER_TEMP/stage7-logs/preflight.log"
+          echo "STAGE7_READY=1" >> "$GITHUB_ENV"
+          echo "STAGE7_LOG_DIR=$RUNNER_TEMP/stage7-logs" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------
+      # From here on, gates are independent: one failing gate must not hide the
+      # evidence of the others. STAGE7_READY is only set by the two gates above,
+      # so a preflight or manifest failure still stops everything.
+      # ------------------------------------------------------------------
+      - name: prepare log harness
+        if: env.STAGE7_READY == '1'
+        run: |
+          set -uo pipefail
+          printf 'step\texit\tduration_s\tlog\n' > "$STAGE7_LOG_DIR/results.tsv"
+          cat > "$STAGE7_LOG_DIR/helper.sh" <<'SH'
+          # Run one command, keep its raw output, record its REAL exit code.
+          #
+          # The Actions bash shell starts with -e, and `set -uo pipefail` does not
+          # clear it. A bare `cmd; rc=$?` therefore never reaches the assignment:
+          # the step dies and the failure is unrecorded (measured: exit 1, 4, 7 and
+          # 127 each recorded 0 rows). `if cmd` puts the command in a condition
+          # context, where errexit is suppressed, so the status survives.
+          #
+          # No pipeline between the command and its log either: a pipeline reports
+          # its last element's status, and reporting that as the command's is how a
+          # failing suite once read as a pass.
+          #
+          # $SECONDS is a bash builtin: no subprocess, no failure mode of its own.
+          run_logged() {
+            local name="$1"; shift
+            local log="$STAGE7_LOG_DIR/$name.log" t0=$SECONDS rc=0
+            if "$@" >"$log" 2>&1; then
+              rc=0
+            else
+              rc=$?
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$name" "$rc" "$((SECONDS - t0))" "$log" >> "$STAGE7_LOG_DIR/results.tsv"
+            echo "run $name - exit $rc - $((SECONDS - t0))s"
+            tail -n 25 "$log"
+            if [ "$rc" -ne 0 ]; then
+              STAGE7_FAILED=$((STAGE7_FAILED + 1))
+            fi
+            return 0
+          }
+
+          # gofmt is the lint this project's CI enforces. Its own status is
+          # captured the same way, never inferred from errexit.
+          gofmt_check() {
+            local out rc=0
+            if out=$(gofmt -l .); then
+              rc=0
+            else
+              rc=$?
+            fi
+            if [ "$rc" -ne 0 ]; then
+              echo "gofmt failed to run"
+              return "$rc"
+            fi
+            if [ -n "$out" ]; then
+              echo "gofmt needed:"
+              echo "$out"
+              return 1
+            fi
+            return 0
+          }
+
+          # Skip evidence: which tests declined to run, and why.
+          record_skips() {
+            local log="$1" out="$STAGE7_LOG_DIR/skips.txt"
+            { echo "## ${TARGET} go${GO_WANT}"; grep -E '^[[:space:]]*--- SKIP' "$log" || echo "(no skipped tests)"; echo; } >> "$out"
+          }
+
+          # One aggregate for the step. Every command already ran; this is only
+          # the exit status the step hands to Actions. The count is passed in, so
+          # the step block reads it and a linter can follow the variable.
+          finish() {
+            local failed="${1:-0}"
+            if [ "$failed" -ne 0 ]; then
+              echo "step failed: $failed command(s) non-zero"
+              return 1
+            fi
+            echo "step ok"
+            return 0
+          }
+          SH
+          echo "harness ready: $STAGE7_LOG_DIR"
+
+      - name: core suite
+        if: env.STAGE7_READY == '1' && !cancelled()
+        run: |
+          set -uo pipefail
+          . "$STAGE7_LOG_DIR/helper.sh"
+          STAGE7_FAILED=0
+          run_logged build      go build ./...
+          run_logged vet        go vet ./...
+          run_logged test       go test -count=1 -timeout=15m ./...
+          run_logged race       go test -race -count=1 -timeout=15m ./...
+          run_logged modverify  go mod verify
+          # golangci-lint is not installed on a hosted runner and adding a tool is
+          # out of scope; gofmt + vet are what this project's CI enforces.
+          run_logged gofmt      gofmt_check
+          finish "$STAGE7_FAILED"
+
+      - name: platform-relevant regressions (verbose, skip evidence)
+        if: env.STAGE7_READY == '1' && !cancelled()
+        run: |
+          set -uo pipefail
+          . "$STAGE7_LOG_DIR/helper.sh"
+          STAGE7_FAILED=0
+          # The cache-lease, cancellation, process and SARIF tests are the ones
+          # whose behaviour differs per OS. Verbose so a SKIP is visible instead of
+          # silent, and recorded separately as evidence. The pattern is a Test
+          # prefix match, so it also catches the distinct-writer SARIF test.
+          run_logged targeted go test -count=1 -v -timeout=20m \
+            -run 'Test(BinLease|BinCache|Compiled|P23|P24|P25|SARIF|SideFile|ConcurrentSARIF|Cancellation|Deadline|Descendants|Process|Leak|Terminate|Windows|TUISummary|Minimize|AuditC1|AuditC2|AuditC3)' \
+            ./internal/...
+          record_skips "$STAGE7_LOG_DIR/targeted.log"
+
+          # `go test -run` exits 0 when the pattern matches nothing, so an empty
+          # selection would read as a pass. It is not one: the step exists to run
+          # these tests.
+          selected=$(grep -c '^=== RUN' "$STAGE7_LOG_DIR/targeted.log" || true)
+          skipped=$(grep -c -- '--- SKIP' "$STAGE7_LOG_DIR/targeted.log" || true)
+          ran=$(grep -cE '^--- (PASS|FAIL)' "$STAGE7_LOG_DIR/targeted.log" || true)
+          echo "selected: $selected top-level runs, $ran completed, $skipped skipped"
+          if [ "$selected" -eq 0 ]; then
+            echo "FAIL: the targeted pattern selected no tests at all"
+            STAGE7_FAILED=$((STAGE7_FAILED + 1))
+          fi
+          # A SKIP is recorded, not counted as a pass; the log keeps the reason.
+          if [ "$skipped" -gt 0 ]; then
+            echo "note: $skipped skipped on this platform (see skips.txt)"
+          fi
+          finish "$STAGE7_FAILED"
+
+      - name: fixtures and build
+        if: env.STAGE7_READY == '1' && !cancelled()
+        run: |
+          set -uo pipefail
+          . "$STAGE7_LOG_DIR/helper.sh"
+          STAGE7_FAILED=0
+          run_logged fixtures make fixtures
+          run_logged buildbin make build
+          # Windows: the binary carries .exe, which is why the Makefile's bare
+          # ./$(BINARY) is not invoked here - the shipped name is measured, not
+          # assumed.
+          bin=./go-flake-hunter
+          if [ ! -f "$bin" ]; then bin=./go-flake-hunter.exe; fi
+          run_logged version "$bin" version
+          echo "binary: $bin"
+          finish "$STAGE7_FAILED"
+
+      # make smoke drives action.yml's step blocks and needs python3 + awk;
+      # make tui-smoke needs pty/termios, which Windows does not have. The
+      # composite action itself is exercised natively on every platform below, so
+      # this gap is recorded rather than papered over.
+      - name: action harness scripts (unix only)
+        if: env.STAGE7_READY == '1' && !cancelled() && runner.os != 'Windows'
+        run: |
+          set -uo pipefail
+          . "$STAGE7_LOG_DIR/helper.sh"
+          STAGE7_FAILED=0
+          run_logged smoke     make smoke
+          run_logged tuismoke  make tui-smoke
+          finish "$STAGE7_FAILED"
+
+      - name: note the harness gap on Windows
+        if: env.STAGE7_READY == '1' && !cancelled() && runner.os == 'Windows'
+        run: |
+          set -uo pipefail
+          {
+            echo "make smoke / make tui-smoke are Unix-only (python3+awk; pty+termios)."
+            echo "bash:    $(bash --version | head -1)"
+            echo "awk:     $(command -v awk || echo not-found)"
+            echo "python3: $(command -v python3 || echo not-found)"
+            echo "make:    $(command -v make || echo not-found)"
+          } | tee "$STAGE7_LOG_DIR/unix-harness-gap.log"
+
+      # ------------------------------------------------------------------
+      # The real composite action, from THIS candidate commit.
+      #
+      # uses: ./ resolves to the checkout, and a local action has no
+      # github.action_ref, so the release-binary fast path declines and the action
+      # builds its own source: exactly the code under test. If it ever installed a
+      # different Go, the before/after comparison catches it.
+      # ------------------------------------------------------------------
+      - name: record toolchain before the action
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        run: |
+          set -uo pipefail
+          go version > "$STAGE7_LOG_DIR/toolchain.before"
+          cat "$STAGE7_LOG_DIR/toolchain.before"
+
+      - name: composite action - confirmed flake - text
+        id: act_text
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        uses: ./
+        with:
+          paths: ./testdata/fixtures/order-basic
+          budget: '80'
+          timeout: 5m
+          format: text
+          fail-on-flake: 'false'
+
+
+      - name: collect report - text
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_text.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/text"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: text ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the text run (expected when that run failed before writing)"
+          fi
+      - name: composite action - confirmed flake - markdown
+        id: act_markdown
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        uses: ./
+        with:
+          paths: ./testdata/fixtures/order-basic
+          budget: '80'
+          timeout: 5m
+          format: markdown
+          fail-on-flake: 'false'
+
+
+      - name: collect report - markdown
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_markdown.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/markdown"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: markdown ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the markdown run (expected when that run failed before writing)"
+          fi
+      - name: composite action - confirmed flake - json
+        id: act_json
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        uses: ./
+        with:
+          paths: ./testdata/fixtures/order-basic
+          budget: '80'
+          timeout: 5m
+          format: json
+          fail-on-flake: 'false'
+
+
+      - name: collect report - json
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_json.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/json"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: json ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the json run (expected when that run failed before writing)"
+          fi
+      - name: composite action - confirmed flake - sarif
+        id: act_sarif
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        uses: ./
+        with:
+          paths: ./testdata/fixtures/order-basic
+          budget: '80'
+          timeout: 5m
+          format: sarif
+          fail-on-flake: 'false'
+
+
+      - name: collect report - sarif
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_sarif.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/sarif"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: sarif ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the sarif run (expected when that run failed before writing)"
+          fi
+      - name: composite action - clean scan
+        id: act_clean
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        uses: ./
+        with:
+          paths: ./testdata/fixtures/clean
+          budget: '60'
+          timeout: 5m
+          format: json
+          fail-on-flake: 'true'
+
+
+      - name: collect report - clean
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_clean.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/clean"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: clean ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the clean run (expected when that run failed before writing)"
+          fi
+      - name: composite action - partial witness (expected to fail with 4)
+        id: act_partial
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        continue-on-error: true
+        uses: ./
+        with:
+          paths: ./testdata/fixtures/order-basic
+          budget: '1'
+          timeout: 5m
+          format: markdown
+          fail-on-flake: 'false'
+
+
+      - name: collect report - partial
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_partial.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/partial"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: partial ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the partial run (expected when that run failed before writing)"
+          fi
+      - name: create broken and skipped packages
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        run: |
+          set -uo pipefail
+          mkdir -p .stage7-fixtures/broken .stage7-fixtures/skipped
+          printf 'module stage7/broken\n\ngo 1.21\n' > .stage7-fixtures/broken/go.mod
+          cat > .stage7-fixtures/broken/broken_test.go <<'GO'
+          package broken
+
+          import "testing"
+
+          func TestAlwaysFails(t *testing.T) { t.Fatal("deterministic failure") }
+          GO
+          printf 'module stage7/skipped\n\ngo 1.21\n' > .stage7-fixtures/skipped/go.mod
+          cat > .stage7-fixtures/skipped/skipped_test.go <<'GO'
+          package skipped
+
+          import "testing"
+
+          func TestNeedsDatabase(t *testing.T) { t.Skip("no database in CI") }
+          GO
+          echo "created .stage7-fixtures/broken and .stage7-fixtures/skipped"
+
+      - name: composite action - broken test, gate off (exit 0, flakes 0)
+        id: act_broken
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        uses: ./
+        with:
+          paths: ./.stage7-fixtures/broken
+          budget: '20'
+          timeout: 3m
+          format: json
+          fail-on-flake: 'false'
+
+
+      - name: collect report - broken
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_broken.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/broken"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: broken ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the broken run (expected when that run failed before writing)"
+          fi
+      - name: composite action - skipped test (exit 0, flakes 0)
+        id: act_skipped
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        uses: ./
+        with:
+          paths: ./.stage7-fixtures/skipped
+          budget: '20'
+          timeout: 3m
+          format: json
+          fail-on-flake: 'true'
+
+      # --- the gates: EXPECTED to fail their steps ---
+      # continue-on-error only observes the failure so it can be asserted; the
+      # assertions step fails the job unless the outcome is exactly "failure" AND
+      # the run still published its count and report. An unexpected success, or a
+      # failure for an unrelated reason, is caught there.
+
+      - name: collect report - skipped
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_skipped.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/skipped"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: skipped ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the skipped run (expected when that run failed before writing)"
+          fi
+      - name: composite action - confirmed flake gate (expected to fail)
+        id: act_gate
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        continue-on-error: true
+        uses: ./
+        with:
+          paths: ./testdata/fixtures/order-basic
+          budget: '80'
+          timeout: 5m
+          format: markdown
+          fail-on-flake: 'true'
+
+
+      - name: collect report - gate
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_gate.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/gate"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: gate ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the gate run (expected when that run failed before writing)"
+          fi
+      - name: composite action - broken test gate (expected to fail)
+        id: act_broken_gate
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        continue-on-error: true
+        uses: ./
+        with:
+          paths: ./.stage7-fixtures/broken
+          budget: '20'
+          timeout: 3m
+          format: markdown
+          fail-on-flake: 'true'
+
+
+      - name: collect report - broken_gate
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          REPORT: ${{ steps.act_broken_gate.outputs.report }}
+        run: |
+          set -uo pipefail
+          dest="$STAGE7_LOG_DIR/action/broken_gate"
+          mkdir -p "$dest"
+          if [ -n "$REPORT" ] && [ -s "$REPORT" ]; then
+            cp "$REPORT" "$dest/"
+            echo "kept report: broken_gate ($(wc -c < "$REPORT") bytes)"
+          else
+            echo "WARN: no report from the broken_gate run (expected when that run failed before writing)"
+          fi
+      - name: composite action - assertions
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        env:
+          FLAKES_TEXT: ${{ steps.act_text.outputs.flakes }}
+          FLAKES_MARKDOWN: ${{ steps.act_markdown.outputs.flakes }}
+          FLAKES_JSON: ${{ steps.act_json.outputs.flakes }}
+          FLAKES_SARIF: ${{ steps.act_sarif.outputs.flakes }}
+          FLAKES_CLEAN: ${{ steps.act_clean.outputs.flakes }}
+          FLAKES_BROKEN: ${{ steps.act_broken.outputs.flakes }}
+          FLAKES_SKIPPED: ${{ steps.act_skipped.outputs.flakes }}
+          PARTIAL_OUTCOME: ${{ steps.act_partial.outcome }}
+          PARTIAL_FLAKES: ${{ steps.act_partial.outputs.flakes }}
+          GATE_OUTCOME: ${{ steps.act_gate.outcome }}
+          GATE_FLAKES: ${{ steps.act_gate.outputs.flakes }}
+          BROKEN_GATE_OUTCOME: ${{ steps.act_broken_gate.outcome }}
+          BROKEN_GATE_FLAKES: ${{ steps.act_broken_gate.outputs.flakes }}
+        run: |
+          set -uo pipefail
+          fail=0
+          check() {
+            if [ "$2" != "$3" ]; then echo "FAIL: $1: got [$2], want [$3]"; fail=1; fi
+          }
+          check "confirmed flakes"   "$FLAKES_TEXT"     1
+          check "format markdown"    "$FLAKES_MARKDOWN" 1
+          check "format json"        "$FLAKES_JSON"     1
+          check "format sarif"       "$FLAKES_SARIF"    1
+          check "clean scan"         "$FLAKES_CLEAN"    0
+          check "broken test"        "$FLAKES_BROKEN"   0
+          check "skipped test"       "$FLAKES_SKIPPED"  0
+
+          # The flake gate must fail FOR THE FLAKE: its artifacts survive it.
+          check "flake gate outcome" "$GATE_OUTCOME" failure
+          check "flake gate flakes"  "$GATE_FLAKES"  1
+          # The broken gate must fail for the broken test, not for a flake.
+          check "broken gate outcome" "$BROKEN_GATE_OUTCOME" failure
+          check "broken gate flakes"  "$BROKEN_GATE_FLAKES"  0
+
+          # Partial: exit 4 and a partial capsule, never a confirmed count.
+          check "partial outcome" "$PARTIAL_OUTCOME" failure
+          check "partial flakes"  "$PARTIAL_FLAKES"  0
+
+          # Read the PER-RUN copies, not the live path. The action writes every
+          # report to $RUNNER_TEMP/go-flake-hunter-report.<format>, so a later run
+          # with the same format overwrites an earlier one (json: confirmed, clean,
+          # broken, skipped; markdown: partial, flake gate, broken gate). Each run
+          # is copied next to its own step before the next one can clobber it.
+          act="$STAGE7_LOG_DIR/action"
+          json_report="$act/json/report.json"
+          clean_report="$act/clean/report.json"
+          partial_report="$act/partial/go-flake-hunter-report.markdown"
+          gate_report="$act/gate/go-flake-hunter-report.markdown"
+
+          if [ -s "$json_report" ] && head -c 1 "$json_report" | grep -q '{' &&
+             grep -q '"schema": "go-flake-hunter/v2"' "$json_report" &&
+             grep -q '"status": "confirmed"' "$json_report"; then
+            echo "json report ok: $(wc -c < "$json_report") bytes, one confirmed flake"
+          else
+            echo "FAIL: the json run's preserved report is not the confirmed-flake document"
+            fail=1
+          fi
+          if [ -s "$clean_report" ] && head -c 1 "$clean_report" | grep -q '{' &&
+             grep -q '"flakes": \[\]' "$clean_report"; then
+            echo "clean report ok: $(wc -c < "$clean_report") bytes, empty flakes"
+          else
+            echo "FAIL: the clean run's preserved report does not show an empty flake list"
+            fail=1
+          fi
+          if [ -s "$partial_report" ] && grep -qi 'partial\|inconclusive' "$partial_report"; then
+            echo "partial report ok: $(wc -c < "$partial_report") bytes, partial verdict present"
+          else
+            echo "FAIL: the partial run's preserved report does not carry a partial verdict"
+            fail=1
+          fi
+          if [ -s "$gate_report" ] && grep -q '^### flake:' "$gate_report"; then
+            echo "gate report ok: $(wc -c < "$gate_report") bytes, flake heading present"
+          else
+            echo "FAIL: the gated run's preserved report carries no flake heading"
+            fail=1
+          fi
+
+          # Capsules the action staged. One store per invocation, so these cannot
+          # collide; count them and fail loudly if the copy fails.
+          found=0
+          for d in "$RUNNER_TEMP"/capsules/*/; do
+            [ -d "$d" ] || continue
+            n=$(find "$d" -name 'gfh_*.json' | wc -l | tr -d ' ')
+            if [ "$n" -gt 0 ]; then
+              cp -R "$d" "$act/capsules-$(basename "$d")" || { echo "FAIL: could not copy capsules from $d"; fail=1; }
+              found=$((found + n))
+            fi
+          done
+          echo "capsules collected: $found"
+          if [ "$found" -lt 1 ]; then
+            echo "FAIL: no capsule artifact was produced by any action run"
+            fail=1
+          fi
+          find "$act" -type f | sort | head -40 || true
+          exit "$fail"
+
+      - name: verify the toolchain did not move under the action
+        if: env.STAGE7_READY == '1' && !cancelled() && matrix.action == 'true'
+        run: |
+          set -uo pipefail
+          go version > "$STAGE7_LOG_DIR/toolchain.after"
+          if ! diff -u "$STAGE7_LOG_DIR/toolchain.before" "$STAGE7_LOG_DIR/toolchain.after"; then
+            echo "FAIL: the composite action changed the Go toolchain"
+            exit 1
+          fi
+          echo "toolchain unchanged across the action: $(cat "$STAGE7_LOG_DIR/toolchain.after")"
+
+      # ------------------------------------------------------------------
+      # Verdict: aggregate every recorded exit code. A step's own failure has
+      # already marked the job red; this keeps the reason in one place and shows
+      # that no independent gate was silently skipped.
+      # ------------------------------------------------------------------
+      - name: verdict
+        if: always() && env.STAGE7_READY == '1'
+        run: |
+          set -uo pipefail
+          results="$STAGE7_LOG_DIR/results.tsv"
+          if [ ! -f "$results" ]; then
+            echo "FAIL: no result row was recorded at all"
+            exit 1
+          fi
+          echo "recorded commands: $(($(wc -l < "$results") - 1))"
+          bad=$(awk -F'\t' 'NR > 1 && $2 != 0 { print $1 "=" $2 }' "$results")
+          if [ -n "$bad" ]; then
+            echo "FAIL: non-zero commands: $bad"
+            exit 1
+          fi
+          echo "all recorded commands exit 0"
+
+      - name: job summary
+        if: always()
+        run: |
+          set -uo pipefail
+          dir="${STAGE7_LOG_DIR:-$RUNNER_TEMP/stage7-logs}"
+          results="$dir/results.tsv"
+          {
+            echo "### ${TARGET} go${GO_WANT}"
+            echo
+            echo "commit $GITHUB_SHA runner ${{ matrix.os }} ${RUNNER_OS}/${RUNNER_ARCH}"
+            echo
+            if [ -f "$dir/preflight.log" ]; then
+              echo '```'
+              cat "$dir/preflight.log"
+              echo '```'
+            fi
+            if [ -f "$results" ]; then
+              echo '| step | exit | s |'
+              echo '|---|---|---|'
+              tail -n +2 "$results" | awk -F'\t' '{printf "| %s | %s | %s |\n", $1, $2, $3}'
+            else
+              echo "_no result rows recorded: the preflight or manifest gate stopped this job_"
+            fi
+            if [ -s "$dir/skips.txt" ]; then
+              echo
+              echo '```'
+              cat "$dir/skips.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload raw logs and action artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage7-${{ matrix.label }}-go${{ matrix.go }}
+          path: |
+            ${{ runner.temp }}/stage7-logs
+            ${{ runner.temp }}/stage7-preflight
+          retention-days: 7
+          if-no-files-found: warn

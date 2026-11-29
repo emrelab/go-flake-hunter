@@ -9,7 +9,7 @@
 
 > Reproduce the flake in 30 seconds instead of 30 minutes — and leave a permanent regression test in the repo.
 
-307 tests + 2 fuzz targets · CI on linux/macos/windows + a nightly sweep · zero dependencies ·
+405 tests + 2 fuzz targets · CI on linux/macos/windows + a nightly sweep · zero dependencies ·
 eight real upstream flake cases reduced to witnesses ([evidence](docs/real-world/README.md))
 
 Fixes found this way are merged upstream: [tailscale/tailscale#22408 and
@@ -20,9 +20,11 @@ The jamf-cli case, written up: [1736 tests → one
 polluter](docs/writing/shrinking-1873-suspects-to-one-polluter.md).
 
 Finds flaky Go-test failures caused by **order, parallelism, repetition and
-environment**, shrinks them to a 1-minimal witness (polluter → victim, the
-smallest set ddmin can prove — not a global minimum) and
-generates a regression test you can commit.
+environment**, shrinks them to a small witness (polluter → victim) and
+generates a regression test you can commit. The witness is 1-minimal when the
+reproduction is deterministic; when it is probabilistic it is the smallest set
+this search found and then saw reproduce N times — not a global minimum, and
+never a promise that no smaller polluter exists.
 
 It does *not* detect flaky tests — that layer is crowded (BuildPulse, Trunk,
 `gotestsum --rerun-fails`). This tool does **reproduction** and
@@ -351,8 +353,14 @@ the packages that did run.
 Partial capsules carry `"conclusion": "inconclusive"` in reports.
 
 `go-flake-hunter init --replay-capsule .go-flake-hunter/gfh_ID.json` adds a regression
-gate for a committed capsule: replayed failure turns CI red, a complete
-0/3 replay turns it green, and an incomplete replay reports an unknown result. Cross-binary capsules replay both stages; no generated test is needed.
+gate for a committed capsule. A reproduced failure turns CI red. The gate turns
+green after replay reports three completed rounds with no reproduction. An
+incomplete replay or a binary without an explicit completion count, including
+v0.4.0, leaves a zero-reproduction result unknown and exits
+nonzero. The replay workflow builds both steps’ shared CLI from the module pinned
+in your go.mod. Pin a revision with replay completion support, or use a local
+`replace` pointing to a committed copy of that source before release. Ordinary
+hunt-only workflows install the published CLI. Cross-binary capsules replay both stages without a generated test.
 
 `hunt --jobs N` scans up to N package directories concurrently (default
 `min(NumCPU, 4)`). All workers share one run/time budget and reports merge in
@@ -370,7 +378,10 @@ A suspected-only hunt returns 0 with its findings; a suspected-only `repro`
 returns 3 because strict reproduction was not achieved. `replay` can gather new
 observations from a suspected capsule without promoting its stored status.
 Intervals summarize the small observed sample; they do not promise a future
-failure rate. The JSON Action `flakes` output counts confirmed findings only.
+failure rate. The Action's `flakes` output counts confirmed findings only, in
+every `format`: suspected, partial and broken results are reported and uploaded
+but never counted, and a known baseline flake stays counted while the gate stays
+green.
 
 ## Exit codes
 

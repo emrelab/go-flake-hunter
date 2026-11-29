@@ -7,6 +7,13 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- **Minimality is claimed only where it is earned**: `search.Minimize` now
+  documents the contract per predicate. A deterministic predicate still yields a
+  1-minimal set (and never a global minimum); a probabilistic one yields "the
+  smallest set this search found and then observed reproducing N times", with no
+  minimality guarantee — re-verification bounds the reproduction claim, it does
+  not repair a reduction the search never took. The README, `docs/ARCHITECTURE.md`
+  and `domain.Witness` said otherwise.
 - **Go baseline**: module `go` directive moved from 1.24 to 1.26. Building from
   source now needs Go 1.26+; prebuilt binaries and `go install` under the
   default `GOTOOLCHAIN=auto` are unaffected. The floor for *target* repos stays
@@ -21,6 +28,52 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   `go tool` fallback the performance document claimed was gone.
 
 ### Fixed
+- **The Action reports the real flake count in every format**: `flakes` was read
+  out of the rendered report with a text pattern, and a SARIF document matched
+  none of them, so a scan with a confirmed flake reported `flakes=0` while the
+  gate correctly exited 1. It is now counted from the capsule store — the
+  format-independent record — with the documented contract (confirmed findings
+  only; suspected, partial and broken are reported but never counted) and a hard
+  error instead of a silent zero when a capsule cannot be read.
+- **The TUI summary states skipped tests**: it counted broken tests only, so a
+  package whose tests all skipped read as a clean scan. The line now names its
+  two units ("… findings; … broken, … skipped tests") and a conditional SKIP that
+  another hypothesis explained stays out of the skipped count.
+- **A measured order candidate survives a budget stop**: the order probe keeps
+  the strongest witness it has already observed (k/n reproduced) when a later
+  seed runs out of budget or the context is cancelled, the registry carries it
+  out with the stop, and the scanner writes it as a `suspected` capsule instead
+  of an empty `partial` one. The stop still decides the exit code (4/130) and
+  the capsule is never promoted to `confirmed`.
+- **GOFLAGS is parsed the way `go` parses it**: quoted whole-token forms
+  (`'-exec=/shim'`) are no longer invisible to the fast runner's safety check,
+  so a wrapper that the go command would apply is not silently skipped (measured:
+  a false confirmed env capsule). Unparseable or unreadable GOFLAGS falls back to
+  the `go test` path instead of guessing.
+- **GOFLAGS discovery honours cancellation**: `go env GOFLAGS` runs on the
+  caller's context, cancellation and deadlines keep their identity, and only a
+  successful read is memoized — a failed read is retried and never reported as
+  "no runtime flags".
+- **A package-level failure is not "no failing tests"**: `repro --from-json`
+  now reports a log whose TestMain (or suite harness) failed the package as
+  exit 7 (`package failed`), while named suspects from a mixed log are still
+  processed. Build failures keep exit 6.
+- **A SKIP no longer cancels the other hypotheses**: order and env run the
+  package at `-parallel=1` and parallel uses its own width, so a test that skips
+  at repeat's default parallelism can still fail under those conditions. The
+  registry records the skip per observation and reports `skipped` only when no
+  hypothesis measured a PASS or FAIL; a budget that cannot pay for the remaining
+  conditions is an incomplete scan (exit 4), never a clean one.
+- **Replay requires the polluter to have run**: a skipped polluter emits a
+  terminal event, which used to count as a completed round and turn a cross-
+  binary, cross-clause or same-package replay into `0/3 reproduced, 3/3
+  completed` (exit 3) — read by the generated CI gate as a fixed flake. A
+  skipped or missing required step is now an incomplete round (exit 7), and a
+  failed polluter stage is no longer reported as "not reproduced".
+- **Generated CI workflow**: hunt preserves its CLI exit code and publishes
+  capsules after a failing run. Report write failures return 10. Workflows
+  with a replay gate build one CLI from the consumer's pinned Go module for
+  both steps. A legacy CLI without a completion count still fails closed.
 - **SKIP is not PASS**: the repeat and env probes now require a measured PASS or
   FAIL on both sides of a comparison. A skip-then-fail sequence no longer
   confirms a repeat witness, and a value-dependent env flake that fails in

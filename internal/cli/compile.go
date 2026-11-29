@@ -249,17 +249,10 @@ func verifyCompiled(ctx context.Context, r gotest.Runner, dir string, c domain.C
 			Parallel: 1,
 			Tags:     c.Witness.Flags.Tags,
 			Short:    c.Witness.Flags.Short,
+			Race:     c.Witness.Flags.Race,
 		}
-		res, err := r.Run(ctx, iso)
-		if err != nil {
+		if err := requireIsolatedPass(ctx, r, iso, c.Witness.Victim.Name); err != nil {
 			return "", err
-		}
-		if res.BuildFailed {
-			return "", domain.Wrap(domain.ErrBuildFailed, "the package does not build: %s", firstBuildLine(res.BuildOutput))
-		}
-		if res.Failed(c.Witness.Victim.Name) {
-			return "", domain.Wrap(domain.ErrNotReproducible,
-				"%s fails in isolation; the artifact would attribute an unrelated failure", c.Witness.Victim.Name)
 		}
 	}
 	res, err := r.Run(ctx, compile.VerifySpec(c, dir))

@@ -66,6 +66,9 @@ const (
 	RunPackageFailed RunState = "package-failed"
 	RunIncomplete    RunState = "incomplete"
 	RunBroken        RunState = "broken"
+	// RunSkipped the test did not run under the scan's flags (t.Skip): a
+	// verdict about the test, not a missing one.
+	RunSkipped RunState = "skipped"
 )
 
 type PackageResult struct {

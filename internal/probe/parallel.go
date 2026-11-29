@@ -65,7 +65,10 @@ func (p Parallel) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*doma
 	if alone.BuildFailed {
 		return nil, buildFailed(tgt, alone)
 	}
-	if alone.Failed(tgt.Test.Name) {
+	if !alone.Passed(tgt.Test.Name) {
+		if skippedResult(alone, tgt.Test.Name, 1) {
+			return nil, domain.Wrap(domain.ErrTestSkipped, "%s skipped in the isolated control run", tgt.Test.Name)
+		}
 		return nil, ErrNotReproduced
 	}
 
@@ -79,7 +82,10 @@ func (p Parallel) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*doma
 	if serial.BuildFailed {
 		return nil, buildFailed(tgt, serial)
 	}
-	if serial.Failed(tgt.Test.Name) {
+	if !serial.Passed(tgt.Test.Name) {
+		if skippedResult(serial, tgt.Test.Name, 1) {
+			return nil, domain.Wrap(domain.ErrTestSkipped, "%s skipped in the serial control run", tgt.Test.Name)
+		}
 		return nil, ErrNotReproduced
 	}
 
@@ -94,6 +100,9 @@ func (p Parallel) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*doma
 		return nil, buildFailed(tgt, conc)
 	}
 	if !conc.Failed(tgt.Test.Name) {
+		if skippedResult(conc, tgt.Test.Name, 1) {
+			return nil, domain.Wrap(domain.ErrTestSkipped, "%s skipped in the concurrent control run", tgt.Test.Name)
+		}
 		return nil, ErrNotReproduced
 	}
 

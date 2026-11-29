@@ -3,11 +3,9 @@
 package policy
 
 import (
-	"context"
 	"errors"
 	"os"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -29,32 +27,20 @@ const (
 	errLockViolation = syscall.Errno(33)
 )
 
-func flockExclusive(ctx context.Context, f *os.File) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var ov syscall.Overlapped
-		// One byte at offset 0: the range is a token, the file carries no data.
-		ok, _, callErr := procLockFileEx.Call(uintptr(f.Fd()),
-			lockfileExclusiveLock|lockfileFailImmediately, 0, 1, 0,
-			uintptr(unsafe.Pointer(&ov)))
-		if ok != 0 {
-			return nil
-		}
-		if !errors.Is(callErr, errLockViolation) {
-			// A zero Errno on a failed call must not read as "lock held".
-			if callErr == nil || errors.Is(callErr, syscall.Errno(0)) {
-				return errors.New("LockFileEx failed without an error code")
-			}
-			return callErr
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(20 * time.Millisecond):
-		}
+func tryFlock(f *os.File) (bool, error) {
+	var ov syscall.Overlapped
+	ok, _, err := procLockFileEx.Call(f.Fd(), lockfileExclusiveLock|lockfileFailImmediately,
+		0, 1, 0, uintptr(unsafe.Pointer(&ov)))
+	if ok != 0 {
+		return true, nil
 	}
+	if errors.Is(err, errLockViolation) {
+		return false, nil
+	}
+	if err == nil || errors.Is(err, syscall.Errno(0)) {
+		return false, errors.New("LockFileEx failed without an error code")
+	}
+	return false, err
 }
 
 func funlock(f *os.File) error {

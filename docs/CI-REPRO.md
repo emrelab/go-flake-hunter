@@ -135,7 +135,9 @@ below). The real output, indented because it contains a fence of its own:
 - `--format markdown` is the job summary body, byte for byte — no templating needed.
 - `--from-json` resolves import paths with `go list`, so it must run inside the
   repository the log came from.
-- Exit codes: `0` witness found, `3` not reproduced, `4` budget exhausted
-  (`internal/cli/repro.go:77-83`).
+- `repro --from-json` returns `0` when it finds a witness, `2` for a truncated
+  log, `3` when it cannot reproduce a suspect, and `4` when it spends the budget.
+  A recorded build failure returns `6`. In a complete mixed log, the command
+  still investigates the named test failures and writes any witnesses it finds.
 The workflow uses `failure()` so the repro job runs after a failed test job.
 The job summary uses the workflow’s read-only permissions, including on fork PRs.

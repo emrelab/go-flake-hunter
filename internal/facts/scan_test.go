@@ -54,6 +54,48 @@ func TestFlakeRegression_TestPlain(t *testing.T) {
 	}
 }
 
+// A bodyless function declaration is valid Go when its body comes from
+// elsewhere (assembly or //go:linkname): `go test -list` accepts the package.
+// Analysing fn.Body == nil used to walk a nil AST node and panic, killing the
+// hunt for a package the toolchain builds fine.
+func TestScanHandlesBodylessTestDeclarations(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module bodyless\n\ngo 1.21\n")
+	write("clock_test.go", `package bodyless
+
+import (
+	"testing"
+	_ "unsafe"
+)
+
+//go:linkname nanotime runtime.nanotime
+func nanotime() int64
+
+func TestPlain(t *testing.T) {
+	if nanotime() <= 0 {
+		t.Fatal("clock")
+	}
+}
+`)
+
+	f, err := facts.Scan(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.Clause["TestPlain"]; !ok {
+		t.Errorf("the normal test lost its clause: %v", f.Clause)
+	}
+	if _, ok := f.TestPos["TestPlain"]; !ok {
+		t.Errorf("the normal test lost its position: %v", f.TestPos)
+	}
+}
+
 func fixture(t *testing.T, name string) string {
 	t.Helper()
 	p, err := filepath.Abs(filepath.Join("..", "..", "testdata", "fixtures", name))

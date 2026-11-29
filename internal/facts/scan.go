@@ -229,6 +229,12 @@ type funcUsage struct {
 // write loses the signal.
 func analyseFunc(fn *ast.FuncDecl, globals map[string]bool) funcUsage {
 	u := funcUsage{envVals: map[string][]string{}}
+	if fn.Body == nil {
+		// A bodyless declaration (assembly or //go:linkname) is valid Go and
+		// builds; it has no effects to classify, and ast.Inspect would
+		// dereference the nil body.
+		return u
+	}
 	writeSet := map[string]bool{}
 	readSet := map[string]bool{}
 

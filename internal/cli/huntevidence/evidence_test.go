@@ -175,6 +175,40 @@ func TestHuntCrossBinaryEndToEnd(t *testing.T) {
 	if !strings.Contains(out, "deterministic") || !strings.Contains(out, "3/3") {
 		t.Errorf("replay output:\n%s", out)
 	}
+	if !strings.Contains(out, "rounds   : 3/3 completed") {
+		t.Errorf("replay must report all three completed rounds: %s", out)
+	}
+
+	if err := os.WriteFile(filepath.Join(a, "a_test.go"), []byte(`package a
+import "testing"
+func TestNoop(t *testing.T) {}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("polluter removed", func(t *testing.T) {
+		code, out, errs := clitest.Run("replay", ids[0], "--capsule-dir", store,
+			"--pkg", b, "--polluter-pkg", a, "-n", "1")
+		if code != domain.ExitPackageFailed || !strings.Contains(errs, "polluter TestBad did not run") {
+			t.Fatalf("replay exit=%d, want missing polluter verdict\n%s%s", code, out, errs)
+		}
+		if !strings.Contains(out, "0/1 completed (0 reproduced)") {
+			t.Errorf("replay must report zero completed rounds: %s", out)
+		}
+	})
+	if err := os.WriteFile(filepath.Join(b, "b_test.go"), []byte(`package b
+import "testing"
+func TestVictim(t *testing.T) { t.Fatal("unrelated failure") }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("unrelated victim failure", func(t *testing.T) {
+		code, out, errs := clitest.Run("replay", ids[0], "--capsule-dir", store,
+			"--pkg", b, "--polluter-pkg", a, "-n", "1")
+		if code != domain.ExitNotReproduced || !strings.Contains(errs, "fails in isolation") {
+			t.Fatalf("replay exit=%d, want failed isolation\n%s%s", code, out, errs)
+		}
+		if !strings.Contains(out, "0/1 completed (0 reproduced)") {
+			t.Errorf("replay must report zero completed rounds: %s", out)
+		}
+	})
 }
 
 // Without --polluter-pkg the foreign-package flake stays invisible — and hunt
@@ -220,6 +254,65 @@ func TestCrossClauseSharedMemoryLifecycle(t *testing.T) {
 	code, _, errs = clitest.Run("compile", ids[0], "--pkg", dir, "--capsule-dir", store)
 	if code != domain.ExitUnsupported || !strings.Contains(errs, "go-flake-hunter replay") {
 		t.Fatalf("compile %d %s", code, errs)
+	}
+
+	outer := filepath.Join(dir, "outer_test.go")
+	src, err := os.ReadFile(outer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(src), "clausemismatch.Shared() != 0", "clausemismatch.Shared() >= 0", 1)
+	if changed == string(src) {
+		t.Fatal("victim condition not found in fixture")
+	}
+	if err := os.WriteFile(outer, []byte(changed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs = clitest.Run("replay", ids[0], "--pkg", dir, "--capsule-dir", store, "-n", "1")
+	if code != domain.ExitNotReproduced || !strings.Contains(errs, "fails in isolation") {
+		t.Fatalf("replay exit=%d, want failed isolation\n%s%s", code, out, errs)
+	}
+}
+
+func TestOrderKeepsSearchingAfterSourceOrderWitnessFails(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module orderseed\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package orderseed
+import "testing"
+var dirty bool
+func TestNoise(t *testing.T) {
+	if t.Name() == "TestNoise" { dirty = true }
+}
+func TestVictim(t *testing.T) {
+	if dirty { t.Fatal("dirty state") }
+}
+func TestPolluter(t *testing.T) { dirty = true }
+`
+	if err := os.WriteFile(filepath.Join(dir, "order_test.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, fast := range []string{"true", "false"} {
+		t.Run("fast="+fast, func(t *testing.T) {
+			store := capsule.NewStore(t.TempDir())
+			code, out, errs := clitest.Run("repro", dir, "TestVictim", "--fast="+fast, "--capsule-dir", store.Dir)
+			if code != domain.ExitOK {
+				t.Fatalf("repro exit=%d, later shuffle should confirm TestPolluter\n%s%s", code, out, errs)
+			}
+			ids, err := store.List()
+			if err != nil || len(ids) != 1 {
+				t.Fatalf("want one capsule, got %v (%v)", ids, err)
+			}
+			c, err := store.Read(ids[0])
+			if err != nil || c.Status != domain.StatusConfirmed || c.Kind != domain.KindOrder ||
+				len(c.Witness.Polluters) != 1 || c.Witness.Polluters[0].Name != "TestPolluter" {
+				t.Fatalf("wanted confirmed order witness for TestPolluter, got %+v (%v)", c, err)
+			}
+		})
 	}
 }
 

@@ -137,8 +137,11 @@ func TestRepeatSkipIsNotEvidence(t *testing.T) {
 		return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusSkip}), nil
 	}}
 	w, err := probe.Repeat{}.Probe(context.Background(), tgt, fake)
-	if w != nil || !errors.Is(err, probe.ErrNotReproduced) {
-		t.Fatalf("w=%+v err=%v; a skipped run must not confirm anything", w, err)
+	if w != nil || !errors.Is(err, domain.ErrTestSkipped) {
+		t.Fatalf("w=%+v err=%v; a skipped run must not confirm anything and must be classified as a skip", w, err)
+	}
+	if errors.Is(err, probe.ErrNotReproduced) {
+		t.Fatal("a skip must not read as 'this hypothesis does not explain it': that invites later probes to spend runs on a test that never runs")
 	}
 }
 

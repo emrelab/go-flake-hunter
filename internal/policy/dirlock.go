@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Directory locking.
@@ -116,6 +117,48 @@ func acquireFileLock(ctx context.Context, key string) (*os.File, error) {
 		return nil, err
 	}
 	if err := flockExclusive(ctx, f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func flockExclusive(ctx context.Context, f *os.File) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ok, err := tryFlock(f)
+		if ok || err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// LockFile locks a stable cache lock file. Closing the handle releases ownership.
+// With wait=false, contention returns (nil, nil). Never unlink the lock file:
+// a waiter may already have the original inode open.
+func LockFile(ctx context.Context, path string, wait bool) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if wait {
+		err = flockExclusive(ctx, f)
+	} else {
+		var ok bool
+		ok, err = tryFlock(f)
+		if !ok && err == nil {
+			_ = f.Close()
+			return nil, nil
+		}
+	}
+	if err != nil {
 		_ = f.Close()
 		return nil, err
 	}

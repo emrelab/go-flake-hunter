@@ -85,6 +85,61 @@ func (p Order) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.
 	}
 
 	regex := "^" + tgt.Test.Name + "$"
+	isolatedPassed := false
+	var suspected *domain.Witness
+	var suspectedErr error
+	// A SKIP is conclusive only when every condition this probe measured
+	// skipped. The shuffle seeds are distinct permutations, so a baseline
+	// skip does not rule out a failure under another order.
+	observedRun, observedSkip := false, false
+	note := func(res *domain.RunResult) {
+		if _, ok := measuredStatus(res, tgt.Test.Name); ok {
+			observedRun = true
+			return
+		}
+		if skippedResult(res, tgt.Test.Name, 1) {
+			observedSkip = true
+		}
+	}
+	// Keep the strongest measured candidate across every exit path. A budget
+	// error on the next seed must not erase a 2/3 witness already observed
+	// (measured: the partial candidate vanished and the scan reported an empty
+	// partial capsule). "Strongest" = most reproduced rounds; a tie keeps the
+	// earlier one, so the report does not churn between equal candidates.
+	keepSuspected := func(w *domain.Witness, err error) {
+		if w == nil || w.Verification == nil {
+			return
+		}
+		if suspected == nil || w.Verification.Failures > suspected.Verification.Failures {
+			suspected, suspectedErr = w, err
+		}
+	}
+	tryOrder := func(order []string, seed int64) (*domain.Witness, error) {
+		if !isolatedPassed {
+			alone, err := runFor(ctx, r, tgt.Test.Name, domain.RunSpec{
+				Package: tgt.Dir, RunRegex: regex, Count: 1, Parallel: 1,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if alone.BuildFailed {
+				return nil, buildFailed(tgt, alone)
+			}
+			if !alone.Passed(tgt.Test.Name) {
+				return nil, ErrNotReproduced
+			}
+			isolatedPassed = true
+		}
+		w, err := p.minimize(ctx, tgt, r, order, verify, seed)
+		if errors.Is(err, domain.ErrNotReproducible) {
+			keepSuspected(w, err)
+			return nil, nil
+		}
+		if errors.Is(err, domain.ErrNotReproduced) {
+			return nil, nil
+		}
+		return w, err
+	}
 
 	// (1) The whole package, source order, single-threaded. One run, and it is
 	// cached for every other test in this package: it answers both "does the
@@ -97,23 +152,16 @@ func (p Order) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.
 	if all.BuildFailed {
 		return nil, buildFailed(tgt, all)
 	}
+	note(all)
 
-	// (2) Alone, single-threaded. Only paid when the package run failed: a test
-	// that fails by itself is broken, not flaky, and no ordering edit will help.
+	// (2) Try to explain the source order before looking at other permutations.
 	if all.Failed(tgt.Test.Name) {
-		alone, err := runFor(ctx, r, tgt.Test.Name, domain.RunSpec{
-			Package: tgt.Dir, RunRegex: regex, Count: 1, Parallel: 1,
-		})
-		if err != nil {
-			return nil, err
+		if w, err := tryOrder(all.Order, 0); w != nil || err != nil {
+			if w == nil {
+				w = suspected
+			}
+			return w, err
 		}
-		if alone.BuildFailed {
-			return nil, buildFailed(tgt, alone)
-		}
-		if alone.Failed(tgt.Test.Name) {
-			return nil, ErrNotReproduced
-		}
-		return p.minimize(ctx, tgt, r, all.Order, verify, 0)
 	}
 
 	// (3) Shuffle search. This is what makes order-dependence findable in a
@@ -126,6 +174,9 @@ func (p Order) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.
 	if n <= 1 {
 		// n=1 has exactly one permutation (1! = 1), already covered by the
 		// baseline run. Skip the seed loop entirely.
+		if observedSkip && !observedRun {
+			return nil, domain.Wrap(domain.ErrTestSkipped, "%s skipped in the only order condition", tgt.Test.Name)
+		}
 		return nil, ErrNotReproduced
 	}
 
@@ -147,31 +198,27 @@ func (p Order) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.
 
 	for _, seed := range seeds {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return suspected, err
 		}
 		res, err := runFor(ctx, r, tgt.Test.Name, domain.RunSpec{
 			Package: tgt.Dir, Count: 1, Parallel: 1, ShuffleSeed: seed,
 		})
 		if err != nil {
-			return nil, err
+			// Budget/cancel/build: the scan stops, but a witness already
+			// measured on an earlier seed is evidence and must survive.
+			return suspected, err
 		}
 		if res.BuildFailed {
-			return nil, buildFailed(tgt, res)
+			return suspected, buildFailed(tgt, res)
 		}
+		note(res)
 		if res.Failed(tgt.Test.Name) {
-			w, err := p.minimize(ctx, tgt, r, res.Order, verify, seed)
-			if err == nil {
-				return w, nil
+			if w, err := tryOrder(res.Order, seed); w != nil || err != nil {
+				if w == nil {
+					w = suspected // keep the measured candidate on the way out
+				}
+				return w, err
 			}
-			// A suspicion is a result; anything that is not "this seed does not
-			// explain it" (build, budget, cancel, internal) stops the search.
-			if !errors.Is(err, domain.ErrNotReproduced) {
-				return nil, err
-			}
-			// The victim failed under this permutation but no preceding test
-			// reproduces it (measured: an unrelated first-seed failure hid the
-			// real polluter that a later seed orders correctly). Try the next
-			// seed instead of ending the search on the first miss.
 			continue
 		}
 		// Only count permutations of the expected size; a changed test set
@@ -185,6 +232,12 @@ func (p Order) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.
 				}
 			}
 		}
+	}
+	if suspected != nil {
+		return suspected, suspectedErr
+	}
+	if observedSkip && !observedRun {
+		return nil, domain.Wrap(domain.ErrTestSkipped, "%s skipped in every measured order condition", tgt.Test.Name)
 	}
 	return nil, ErrNotReproduced
 }

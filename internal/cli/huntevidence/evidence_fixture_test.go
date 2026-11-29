@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/emrelab/go-flake-hunter/internal/clitest"
+	"github.com/emrelab/go-flake-hunter/internal/domain"
 )
 
 // The parallel-race fixture is the instrument every concurrency claim is
@@ -126,12 +127,74 @@ func TestParallelRaceFixtureContract(t *testing.T) {
 	})
 
 	t.Run("no witness file is left behind", func(t *testing.T) {
-		left, err := filepath.Glob(filepath.Join(dir, "gfh_witness*"))
-		if err != nil {
-			t.Fatal(err)
+		// The tool's own lifecycle, not a bare `go test`: repro installs the
+		// temporary witness in the package (order and parallel probes) and owns
+		// removing it. A fresh copy keeps the bare `go test` subtests above on
+		// an unchanged file set.
+		work := clitest.FixtureDir(t, "parallel-race")
+		code, out, errOut := clitest.Run("repro", work, "TestParallelBeta",
+			"--seeds", "2", "-capsule-dir", filepath.Join(t.TempDir(), "capsules"))
+		// Whether the flake reproduces is another test's claim; this one only
+		// owns the cleanup contract, so a miss (3) is acceptable and a real
+		// failure (build, budget, internal) is not.
+		if code != domain.ExitOK && code != domain.ExitNotReproduced {
+			t.Fatalf("repro on the fixture failed (exit %d): %s%s", code, out, errOut)
 		}
-		if len(left) != 0 {
-			t.Errorf("witness files left in the fixture: %v", left)
+		if left := witnessLeftovers(t, work); len(left) != 0 {
+			t.Fatalf("witness files left after a completed run: %v", left)
 		}
 	})
+}
+
+// witnessLeftovers lists the temporary harness files the tool's own naming rule
+// recognizes. The old check globbed "gfh_witness*", which matches nothing the
+// generator ever writes (domain.WitnessFileName spells
+// zz_goflakehunter_witness_<suffix>_test.go), so it could never fail.
+func witnessLeftovers(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	for _, e := range entries {
+		if domain.IsWitnessFileName(e.Name()) {
+			left = append(left, e.Name())
+		}
+	}
+	return left
+}
+
+// The detector must recognize what the generator writes and must not fire on
+// the user's own files. A user's witness_test.go and the persistent
+// zz_goflakehunter_test.go regression artifact are both theirs to keep.
+func TestWitnessLeftoverDetectorMatchesTheGeneratedName(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("package p\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("witness_test.go")
+	write("checkout_goflakehunter_test.go")
+	if got := witnessLeftovers(t, dir); len(got) != 0 {
+		t.Fatalf("user files reported as temporary witnesses: %v", got)
+	}
+
+	leftover := domain.WitnessFileName("1740000000000000000")
+	write(leftover)
+	if got := witnessLeftovers(t, dir); len(got) != 1 || got[0] != leftover {
+		t.Fatalf("a real witness file was not detected: %v", got)
+	}
+
+	// The regression itself: the old glob matches nothing, which is why the
+	// assertion could pass with a witness sitting in the directory.
+	old, err := filepath.Glob(filepath.Join(dir, "gfh_witness*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(old) != 0 {
+		t.Fatalf("the old glob matched %v — this test's premise changed", old)
+	}
 }

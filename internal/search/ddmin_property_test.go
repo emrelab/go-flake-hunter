@@ -80,8 +80,9 @@ func sameSet(a, b []domain.TestID) bool {
 //
 //  1. the shrunk witness still satisfies the predicate (no false witness),
 //  2. the witness is a subset of the candidates (nothing invented),
-//  3. re-shrinking the witness changes nothing (idempotence — a ddmin result
-//     is 1-wise minimal, so no proper subset of it can reproduce).
+//  3. re-shrinking the witness changes nothing (idempotence — for these
+//     deterministic predicates a ddmin result is 1-wise minimal, so no single
+//     member can be dropped and still reproduce).
 //
 // Deterministic by construction: the predicates are pure, no rand involved.
 func TestMinimizeProperties(t *testing.T) {

@@ -309,3 +309,38 @@ func TestHuntSARIFSideFileCarriesThePartialCapsule(t *testing.T) {
 		t.Errorf("expected the partial capsule as one result, got %+v", doc.Runs)
 	}
 }
+
+// --format=sarif is a run format, and --sarif keeps its promise "for any
+// format". Together they used to write stdout only and exit 0: the flag
+// silently did nothing.
+func TestHuntSARIFFormatWritesTheSideFile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	dir := clitest.FixtureDir(t, "clean")
+	side := filepath.Join(t.TempDir(), "go-flake-hunter.sarif")
+	code, out, errOut := clitest.Run("hunt", dir, "--format=sarif", "--sarif", side,
+		"-capsule-dir", filepath.Join(t.TempDir(), "c"))
+	if code != domain.ExitOK {
+		t.Fatalf("code = %d, want 0: %s", code, errOut)
+	}
+	data, err := os.ReadFile(side)
+	if err != nil {
+		t.Fatalf("--format=sarif wrote no side file: %v", err)
+	}
+	for name, doc := range map[string][]byte{"stdout": []byte(out), "side": data} {
+		var parsed struct {
+			Version string `json:"version"`
+			Runs    []any  `json:"runs"`
+		}
+		if err := json.Unmarshal(doc, &parsed); err != nil {
+			t.Fatalf("%s is not JSON: %v\n%s", name, err, doc)
+		}
+		if parsed.Version != "2.1.0" || len(parsed.Runs) != 1 {
+			t.Errorf("%s is not one SARIF 2.1.0 run: %s", name, doc)
+		}
+	}
+	if !bytes.Equal([]byte(out), data) {
+		t.Error("stdout and the side file carry different documents")
+	}
+}
