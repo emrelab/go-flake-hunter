@@ -283,7 +283,7 @@ jobs:
           # silent, and recorded separately as evidence. The pattern is a Test
           # prefix match, so it also catches the distinct-writer SARIF test.
           run_logged targeted go test -count=1 -v -timeout=20m \
-            -run 'Test(BinLease|BinCache|Compiled|P23|P24|P25|SARIF|SideFile|ConcurrentSARIF|Cancellation|Deadline|Descendants|Process|Leak|Terminate|Windows|TUISummary|Minimize|AuditC1|AuditC2|AuditC3)' \
+            -run 'Test(BinLease|BinCache|Compiled|P7_1|P23|P24|P25|SARIF|SideFile|ConcurrentSARIF|Cancellation|Deadline|Descendants|Process|Leak|Terminate|Windows|TUISummary|Minimize|AuditC1|AuditC2|AuditC3)' \
             ./internal/...
           record_skips "$STAGE7_LOG_DIR/targeted.log"
 
@@ -372,7 +372,7 @@ jobs:
           timeout: 5m
           format: text
           fail-on-flake: 'false'
-          artifact-name: stage7-capsules-text
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-text
 
 
       - name: collect report - text
@@ -399,7 +399,7 @@ jobs:
           timeout: 5m
           format: markdown
           fail-on-flake: 'false'
-          artifact-name: stage7-capsules-markdown
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-markdown
 
 
       - name: collect report - markdown
@@ -426,7 +426,7 @@ jobs:
           timeout: 5m
           format: json
           fail-on-flake: 'false'
-          artifact-name: stage7-capsules-json
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-json
 
 
       - name: collect report - json
@@ -453,7 +453,7 @@ jobs:
           timeout: 5m
           format: sarif
           fail-on-flake: 'false'
-          artifact-name: stage7-capsules-sarif
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-sarif
 
 
       - name: collect report - sarif
@@ -480,7 +480,7 @@ jobs:
           timeout: 5m
           format: json
           fail-on-flake: 'true'
-          artifact-name: stage7-capsules-clean
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-clean
 
 
       - name: collect report - clean
@@ -508,7 +508,7 @@ jobs:
           timeout: 5m
           format: markdown
           fail-on-flake: 'false'
-          artifact-name: stage7-capsules-partial
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-partial
 
 
       - name: collect report - partial
@@ -558,7 +558,7 @@ jobs:
           timeout: 3m
           format: json
           fail-on-flake: 'false'
-          artifact-name: stage7-capsules-broken
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-broken
 
 
       - name: collect report - broken
@@ -585,7 +585,7 @@ jobs:
           timeout: 3m
           format: json
           fail-on-flake: 'true'
-          artifact-name: stage7-capsules-skipped
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-skipped
 
       # --- the gates: EXPECTED to fail their steps ---
       # continue-on-error only observes the failure so it can be asserted; the
@@ -618,7 +618,7 @@ jobs:
           timeout: 5m
           format: markdown
           fail-on-flake: 'true'
-          artifact-name: stage7-capsules-gate
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-gate
 
 
       - name: collect report - gate
@@ -646,7 +646,7 @@ jobs:
           timeout: 3m
           format: markdown
           fail-on-flake: 'true'
-          artifact-name: stage7-capsules-broken_gate
+          artifact-name: stage7-${{ matrix.target_os }}-${{ matrix.target_arch }}-go${{ matrix.go }}-broken_gate
 
 
       - name: collect report - broken_gate

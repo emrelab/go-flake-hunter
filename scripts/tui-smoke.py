@@ -28,6 +28,40 @@ import termios
 ANSI = re.compile(r"\x1b\[([0-9;?]*)([ -/]*)([@-~])")
 
 
+def procs_matching(marker):
+    """Processes whose command line mentions marker, excluding this one."""
+    out = subprocess.run(["ps", "-eo", "pid=,command="], capture_output=True, text=True).stdout
+    hits = []
+    for line in out.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        if str(marker) in command:
+            hits.append((int(pid), command[:140]))
+    return hits
+
+
+def assert_no_leftover_processes(marker, timeout=20):
+    """Nothing may still be running against the scratch project after exit.
+
+    A cancelled scan kills its `go test` descendants (GFH-08/P2-2); this is where
+    that promise is measured instead of assumed. Stragglers are killed so a
+    failure cannot wedge the rest of the suite, then reported."""
+    deadline = time.monotonic() + timeout
+    hits = procs_matching(marker)
+    while hits and time.monotonic() < deadline:
+        time.sleep(0.2)
+        hits = procs_matching(marker)
+    if not hits:
+        return
+    for pid, _ in hits:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    raise AssertionError(f"processes still running for {marker}: {hits}")
+
+
 class Terminal:
     def __init__(self, binary, cwd, args, no_color=False):
         self.master, self.slave = pty.openpty()
@@ -146,6 +180,40 @@ def render(frame, path):
     image.save(path)
 
 
+def cancellation_scenario(binary, root, scratch):
+    """Ctrl+C while a task is provably still running.
+
+    The old version waited for "order /", a phase that appears within
+    milliseconds of the start, and then hoped the scan had not finished yet. On
+    a fast runner it had: the TUI showed its (correct) result and the "Stopped"
+    screen never appeared (measured on a GitHub arm64 runner, stage 7).
+
+    This fixture's tests each take over a second, so waiting for a named test to
+    be executing IS the readiness signal. No sleep, and the assertion is still
+    exactly "Stopped. Any partial" — not "stopped or finished".
+    """
+    slow = Path(scratch)/"slow-service"
+    shutil.copytree(root/"testdata/fixtures/cancellation", slow)
+    terminal = Terminal(binary, slow, ["tui", "--budget", "20000"])
+    try:
+        terminal.expect("Workspace loaded")
+        terminal.send(b"n")
+        terminal.expect("TestSlow0")        # executing right now; ~1.2s left
+        terminal.send(b"\x03")              # so this cannot arrive after the end
+        terminal.expect("Stopped. Any partial")
+        capsules = [json.loads(p.read_text()) for p in (slow/".go-flake-hunter").glob("gfh_*.json")]
+        assert any(c["status"] == "partial" for c in capsules), "cancellation must keep the partial capsule"
+        assert not list(slow.glob("zz_goflakehunter_witness_*"))
+        # The TUI stays usable after a cancelled task.
+        terminal.send(b"f")
+        terminal.expect("Stored findings")
+        terminal.send(b"q")
+        terminal.finish()
+    finally:
+        terminal.close()
+    assert_no_leftover_processes(slow)
+
+
 def run(binary, previews):
     root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="gfh-tui-") as scratch:
@@ -207,23 +275,12 @@ def run(binary, previews):
         finally:
             terminal.close()
 
+        cancellation_scenario(binary, root, scratch)
+
+        # A normal fixture again: the NO_COLOR check is about rendering, not
+        # about a running task.
         clean = Path(scratch)/"clean-service"
         shutil.copytree(root/"testdata/fixtures/clean", clean)
-        terminal = Terminal(binary, clean, ["tui", "--budget", "20000"])
-        try:
-            terminal.expect("Workspace loaded")
-            terminal.send(b"n")
-            terminal.expect("order /")
-            terminal.send(b"\x03")
-            terminal.expect("Stopped. Any partial")
-            capsules = [json.loads(p.read_text()) for p in (clean/".go-flake-hunter").glob("gfh_*.json")]
-            assert any(c["status"] == "partial" for c in capsules)
-            assert not list(clean.glob("zz_goflakehunter_witness_*"))
-            terminal.send(b"q")
-            terminal.finish()
-        finally:
-            terminal.close()
-
         terminal = Terminal(binary, clean, [], no_color=True)
         try:
             terminal.expect("Workspace loaded")
@@ -239,7 +296,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="./go-flake-hunter", type=Path)
     parser.add_argument("--preview-dir", type=Path)
+    parser.add_argument("--only", choices=["cancellation"],
+                        help="run one scenario (used for repeat runs)")
     args = parser.parse_args()
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True, exist_ok=True)
-    run(args.binary.resolve(), args.preview_dir)
+    if args.only == "cancellation":
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory(prefix="gfh-tui-cancel-") as scratch:
+            cancellation_scenario(args.binary.resolve(), root, scratch)
+        print("TUI cancellation: passed")
+    else:
+        run(args.binary.resolve(), args.preview_dir)

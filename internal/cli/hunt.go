@@ -366,7 +366,11 @@ func writeSARIFSideFile(path string, flakes []domain.Capsule) error {
 			return fmt.Errorf("sarif file: %w", err)
 		}
 	}
-	if err := os.Rename(tmp, target); err != nil {
+	// A replace, not a write: the new document appears only through a completed
+	// rename, so a failed attempt never exposes a partial file. On Windows a
+	// concurrent reader makes that rename fail (see replacePublish); elsewhere it
+	// is the same single os.Rename.
+	if err := replacePublish(tmp, target); err != nil {
 		return fmt.Errorf("sarif file: %w", err)
 	}
 	return nil
