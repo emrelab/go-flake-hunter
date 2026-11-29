@@ -311,6 +311,19 @@ jobs:
           fi
           finish "$STAGE7_FAILED"
 
+      # The contention path is the one that only fails under load, so it gets
+      # repetitions inside the same job rather than a hope that one pass was
+      # representative. Cheap: the test itself takes well under a second.
+      - name: SARIF contention stress (3x)
+        if: env.STAGE7_READY == '1' && !cancelled()
+        run: |
+          set -uo pipefail
+          . "$STAGE7_LOG_DIR/helper.sh"
+          STAGE7_FAILED=0
+          run_logged sarifstress go test -count=3 -timeout=10m \
+            -run 'TestP24ConcurrentDistinctWritersPublishOneDocument|TestP7_1' ./internal/cli/
+          finish "$STAGE7_FAILED"
+
       - name: fixtures and build
         if: env.STAGE7_READY == '1' && !cancelled()
         run: |

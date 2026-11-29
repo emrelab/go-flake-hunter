@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/emrelab/go-flake-hunter/internal/capsule"
@@ -351,7 +350,7 @@ func writeSARIFSideFile(path string, flakes []domain.Capsule) error {
 	}
 	if info != nil {
 		// Rename itself checks only directory permissions.
-		existing, err := os.OpenFile(target, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		existing, err := openExisting(target)
 		if err != nil {
 			return fmt.Errorf("sarif file: %w", err)
 		}

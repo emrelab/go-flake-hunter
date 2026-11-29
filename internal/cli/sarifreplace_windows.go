@@ -19,16 +19,21 @@ import (
 // report. rename(2) only needs directory permission and never sees this. The
 // measured counter-example is in sarif_windows_share_test.go.
 //
-// A short bounded retry turns "the consumer happened to be reading" into a
-// slightly slower publish instead of a failed run. It is safe to give up: every
-// unsuccessful attempt leaves the previous document byte-identical, because the
-// new document only ever appears through a completed rename.
+// The same two codes come back from the other call that touches the target: the
+// write-open used to inherit the existing document's mode. With several writers
+// publishing to one path, that open races their replaces. Both are contention,
+// not a verdict about permissions, so both go through the same bounded retry.
 //
-// The budget is a judgement backed by the two tests that bracket it: a reader
+// Giving up is safe: every unsuccessful attempt leaves the previous document
+// byte-identical, because the new document only ever appears through a completed
+// rename.
+//
+// The budget is a judgement backed by the tests that bracket it: a reader
 // released after 60ms succeeds well inside it, and a reader held for seconds
-// fails in about the budget with the real error. It is not a guarantee that any
+// fails in about the budget with the real error. It is not a promise that any
 // reader will be waited out, and it is deliberately small — a longer wait would
-// turn a permanently open handle into a stalled run.
+// turn a permanently open handle into a stalled run. A genuinely read-only
+// document therefore costs this budget once before the error surfaces.
 const (
 	sarifReplaceBudget = 400 * time.Millisecond
 	sarifReplaceStep   = 20 * time.Millisecond
@@ -40,16 +45,36 @@ const (
 	errSharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
 )
 
-// replacePublish moves tmp onto target, retrying only while Windows reports that
-// a concurrent open blocked the replace.
-func replacePublish(tmp, target string) error {
-	err := os.Rename(tmp, target)
+// retryShareContention runs fn until it succeeds, the budget is spent, or the
+// error stops looking like contention.
+func retryShareContention(fn func() error) error {
+	err := fn()
 	deadline := time.Now().Add(sarifReplaceBudget)
 	for err != nil && time.Now().Before(deadline) && isTransientShareErr(err) {
 		time.Sleep(sarifReplaceStep)
-		err = os.Rename(tmp, target)
+		err = fn()
 	}
 	return err
+}
+
+// replacePublish moves tmp onto target, waiting out a concurrent open.
+func replacePublish(tmp, target string) error {
+	return retryShareContention(func() error { return os.Rename(tmp, target) })
+}
+
+// openExisting opens the published document for the mode check, waiting out the
+// moment another writer's replace holds it.
+func openExisting(path string) (*os.File, error) {
+	var f *os.File
+	err := retryShareContention(func() error {
+		var openErr error
+		f, openErr = os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		return openErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 func isTransientShareErr(err error) bool {
