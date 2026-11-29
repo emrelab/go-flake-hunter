@@ -93,6 +93,24 @@ func readPublished(path string) (data []byte, busy bool, err error) {
 	return nil, false, err
 }
 
+// readStats is the tally the report quotes: one field per outcome, so no single
+// number can hide what happened.
+type readStats struct {
+	attempts    int // every loop iteration that targeted the file
+	notYet      int // the file did not exist yet
+	busy        int // a replace was in flight; nothing observed
+	otherErrors int // a read failure that is not contention
+	reads       int // a document was returned and inspected
+	ok          int // ... and it was exactly one writer's valid document
+	empty       int // ... and it was zero bytes
+	invalid     int // ... and it was not valid JSON
+	mixed       int // ... and it belonged to no single writer
+
+	writeAttempts int
+	writeOK       int
+	writeFailed   int
+}
+
 // TestP24ConcurrentDistinctWritersPublishOneDocument runs four real processes
 // against one target file while a reader samples it, then asserts:
 //
@@ -126,11 +144,13 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "report.sarif")
 
+	// One counter per outcome. A single "reads" number cannot tell a run that
+	// observed 1500 documents from one that observed none and skipped every
+	// attempt as busy.
 	var (
 		mu         sync.Mutex
 		violations []string
-		reads      int
-		busyReads  int
+		stats      readStats
 		stop       = make(chan struct{})
 		readerDone = make(chan struct{})
 	)
@@ -150,11 +170,23 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 				return
 			default:
 			}
+			mu.Lock()
+			stats.attempts++
+			mu.Unlock()
+
 			data, busy, err := readPublished(target)
 			if err != nil {
 				if os.IsNotExist(err) {
-					continue // nothing published yet
+					// Nothing published yet. Still an attempt, so it stays in the
+					// tally: attempts = reads + busy + notYet + otherErrors.
+					mu.Lock()
+					stats.notYet++
+					mu.Unlock()
+					continue
 				}
+				mu.Lock()
+				stats.otherErrors++
+				mu.Unlock()
 				violate("read: %v", err)
 				continue
 			}
@@ -162,19 +194,25 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 				// A replace is in flight; nothing was observed, so nothing is
 				// claimed about the document. Counted, not ignored.
 				mu.Lock()
-				busyReads++
+				stats.busy++
 				mu.Unlock()
 				continue
 			}
 
 			mu.Lock()
-			reads++
+			stats.reads++
 			mu.Unlock()
 			if len(data) == 0 {
+				mu.Lock()
+				stats.empty++
+				mu.Unlock()
 				violate("read an empty document")
 				continue
 			}
 			if !json.Valid(data) {
+				mu.Lock()
+				stats.invalid++
+				mu.Unlock()
 				violate("read invalid JSON (%d bytes): %s", len(data), truncateForLog(data))
 				continue
 			}
@@ -186,8 +224,15 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 				}
 			}
 			if owner == "" {
+				mu.Lock()
+				stats.mixed++
+				mu.Unlock()
 				violate("read a document belonging to no single writer (%d bytes): %s", len(data), truncateForLog(data))
+				continue
 			}
+			mu.Lock()
+			stats.ok++
+			mu.Unlock()
 		}
 	}()
 
@@ -199,9 +244,19 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 			wg.Add(1)
 			go func(i int, w string) {
 				defer wg.Done()
+				mu.Lock()
+				stats.writeAttempts++
+				mu.Unlock()
 				cmd := exec.Command(self, "-test.run=^TestP24DistinctWriterChild$")
 				cmd.Env = append(os.Environ(), sarifWriterEnv+"="+w, "GFH_TEST_SARIF_TARGET="+target)
 				out, err := cmd.CombinedOutput()
+				mu.Lock()
+				if err != nil {
+					stats.writeFailed++
+				} else {
+					stats.writeOK++
+				}
+				mu.Unlock()
 				if err != nil {
 					errs[i] = fmt.Errorf("writer %s: %w\n%s", w, err, strings.TrimSpace(string(out)))
 				}
@@ -220,15 +275,39 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 	<-readerDone
 
 	mu.Lock()
-	gotReads, gotBusy, gotViolations := reads, busyReads, append([]string(nil), violations...)
+	got := stats
+	gotViolations := append([]string(nil), violations...)
 	mu.Unlock()
 
-	if gotReads == 0 {
-		t.Fatal("the reader never observed a published document; the test asserts nothing")
-	}
+	// The full tally goes into the log, not just the pass/fail: the report has to
+	// be able to say how many reads backed the claim, and how many were skipped.
+	t.Logf("reads: attempts=%d observed=%d ok=%d busy=%d notyet=%d empty=%d invalid=%d mixed=%d otherErrors=%d",
+		got.attempts, got.reads, got.ok, got.busy, got.notYet, got.empty, got.invalid, got.mixed, got.otherErrors)
+	t.Logf("writes: attempts=%d ok=%d failed=%d across %d rounds", got.writeAttempts, got.writeOK, got.writeFailed, rounds)
+
 	if len(gotViolations) > 0 {
-		t.Fatalf("%d of %d reads were not a complete single-writer document:\n%s",
-			len(gotViolations), gotReads, strings.Join(gotViolations, "\n"))
+		t.Fatalf("%d violations over %d observed reads:\n%s",
+			len(gotViolations), got.reads, strings.Join(gotViolations, "\n"))
+	}
+
+	// A meaningful number of reads must have validated a document. Without this,
+	// a run where every attempt was blocked by a sharing violation would report
+	// "0 violations" and prove nothing.
+	const minObservedReads = 100
+	if got.ok < minObservedReads {
+		t.Fatalf("only %d of %d attempted reads observed a complete document (want >= %d); "+
+			"the concurrency claim rests on too few samples: %+v", got.ok, got.attempts, minObservedReads, got)
+	}
+	// Every observed read either validated or was counted as a defect; nothing
+	// may fall between the counters.
+	if got.reads != got.ok+got.empty+got.invalid+got.mixed {
+		t.Fatalf("read accounting does not add up: %+v", got)
+	}
+	if got.attempts != got.reads+got.busy+got.notYet+got.otherErrors {
+		t.Fatalf("attempt accounting does not add up: %+v", got)
+	}
+	if got.writeFailed != 0 || got.writeOK == 0 {
+		t.Fatalf("writers must all succeed: %+v", got)
 	}
 
 	final, err := os.ReadFile(target)
@@ -244,8 +323,7 @@ func TestP24ConcurrentDistinctWritersPublishOneDocument(t *testing.T) {
 	if owner == "" {
 		t.Fatalf("final document belongs to no single writer (%d bytes): %s", len(final), truncateForLog(final))
 	}
-	t.Logf("%d reads (%d skipped as busy), %d rounds; final document is writer %s (%d bytes)",
-		gotReads, gotBusy, rounds, owner, len(final))
+	t.Logf("final document is writer %s (%d bytes)", owner, len(final))
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {

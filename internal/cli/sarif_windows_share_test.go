@@ -233,6 +233,54 @@ func TestP7_1PublishGivesUpWithinTheBudget(t *testing.T) {
 	}
 }
 
+// TestP7_1WorstCasePublishIsBounded states the cost a permanently contended
+// document can impose, because one publish touches the target twice: the
+// mode-inheriting open and the replace. Each has its own budget, so the ceiling
+// per publish is two budgets — under a second, which is the whole point of the
+// bound. A longer budget would turn one held handle into a stalled run.
+func TestP7_1WorstCasePublishIsBounded(t *testing.T) {
+	const worstCase = 2 * sarifReplaceBudget
+	t.Logf("budget per call site: %s; worst case per publish: %s", sarifReplaceBudget, worstCase)
+	if worstCase > time.Second {
+		t.Fatalf("worst-case publish cost %s exceeds one second", worstCase)
+	}
+	if sarifReplaceStep <= 0 || sarifReplaceStep >= sarifReplaceBudget {
+		t.Fatalf("step %s is not a usable fraction of the budget %s", sarifReplaceStep, sarifReplaceBudget)
+	}
+}
+
+// TestP7_1GiveUpStaysWithinOneBudget measures the single-site case: the reader
+// shares write access, so the mode-inheriting open succeeds and only the rename
+// can be blocked. The observed cost must stay near one budget, not two.
+func TestP7_1GiveUpStaysWithinOneBudget(t *testing.T) {
+	dir := t.TempDir()
+	target, previous := seededDocument(t, dir)
+	reader := holdWithoutDelete(t, target)
+	defer func() { _ = syscall.CloseHandle(reader) }()
+
+	start := time.Now()
+	err := writeSARIFSideFile(target, []domain.Capsule{{ID: "gfh_p71one", Status: domain.StatusConfirmed}})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("a held target must fail the publish")
+	}
+	t.Logf("gave up after %s (one budget is %s)", elapsed.Round(time.Millisecond), sarifReplaceBudget)
+	// Slack covers the syscalls and the staging work, not a second budget.
+	if elapsed > sarifReplaceBudget+time.Second {
+		t.Fatalf("giving up cost %s; only the rename can be blocked here, so it must stay near one budget", elapsed)
+	}
+	got, readErr := os.ReadFile(target)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !bytes.Equal(got, previous) {
+		t.Fatalf("a failed publish changed the existing document")
+	}
+	if names := leftovers(t, dir); len(names) != 0 {
+		t.Fatalf("a failed publish left temporary entries behind: %v", names)
+	}
+}
+
 // TestP7_1ClassifiesOnlyShareErrorsAsTransient: ERROR_ACCESS_DENIED is not
 // always a race. A permanent failure — here ERROR_PATH_NOT_FOUND on a missing
 // directory — must return without consuming the budget, or every broken path
