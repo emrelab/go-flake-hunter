@@ -28,38 +28,79 @@ import termios
 ANSI = re.compile(r"\x1b\[([0-9;?]*)([ -/]*)([@-~])")
 
 
-def procs_matching(marker):
-    """Processes whose command line mentions marker, excluding this one."""
-    out = subprocess.run(["ps", "-eo", "pid=,command="], capture_output=True, text=True).stdout
+def group_members(pgid):
+    """Evidence only: the processes still in our process group.
+
+    A ps failure is reported as an error, never read as "no processes": the
+    liveness decision below uses the kernel, not this listing.
+    """
+    try:
+        done = subprocess.run(["ps", "-eo", "pid=,pgid=,command="], capture_output=True, text=True)
+    except OSError as err:
+        return None, f"ps unavailable: {err}"
+    if done.returncode != 0:
+        return None, f"ps exited {done.returncode}: {done.stderr.strip()}"
     hits = []
-    for line in out.splitlines():
-        pid, _, command = line.strip().partition(" ")
-        if not pid.isdigit() or int(pid) == os.getpid():
-            continue
-        if str(marker) in command:
-            hits.append((int(pid), command[:140]))
-    return hits
+    for line in done.stdout.splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        pgid_field, _, command = rest.strip().partition(" ")
+        if pid.isdigit() and pgid_field.isdigit() and int(pgid_field) == pgid:
+            hits.append((int(pid), command[:120]))
+    return hits, None
 
 
-def assert_no_leftover_processes(marker, timeout=20):
-    """Nothing may still be running against the scratch project after exit.
+def group_alive(pgid):
+    """Is anything left in this process group?
 
-    A cancelled scan kills its `go test` descendants (GFH-08/P2-2); this is where
-    that promise is measured instead of assumed. Stragglers are killed so a
-    failure cannot wedge the rest of the suite, then reported."""
+    The kernel answers, not a text match: the TUI is started with
+    start_new_session=True, so its pid is its group id and everything it spawns
+    inherits it. A command-line match is NOT evidence of ownership — an unrelated
+    process can contain the same words, and killing on that basis is how a smoke
+    test kills somebody else's work.
+    """
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def assert_no_leftover_processes(proc, timeout=20):
+    """Nothing we started may still be running.
+
+    Takes the Popen, not a bare id: our own child stays a group member as a zombie
+    until we reap it, so killing without wait() would report a leak that is already
+    dead. Only the group this test created is ever signalled; stragglers are
+    killed so a failure cannot wedge the rest of the suite, then reported with the
+    ps listing as evidence.
+    """
+    pgid = proc.pid
     deadline = time.monotonic() + timeout
-    hits = procs_matching(marker)
-    while hits and time.monotonic() < deadline:
+    while group_alive(pgid) and time.monotonic() < deadline:
         time.sleep(0.2)
-        hits = procs_matching(marker)
-    if not hits:
+    if not group_alive(pgid):
         return
-    for pid, _ in hits:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    raise AssertionError(f"processes still running for {marker}: {hits}")
+    members, ps_error = group_members(pgid)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return  # exited between the check and the kill
+    # A killed group is not gone until the kernel reparents and reaps it; and a
+    # zombie still counts as a member. Give the kill its own bounded window
+    # before claiming the stragglers survived it.
+    try:
+        proc.wait(timeout=5)  # reap our leader; a zombie still sits in the group
+    except subprocess.TimeoutExpired:
+        pass
+    killed_at = time.monotonic()
+    while group_alive(pgid) and time.monotonic() - killed_at < 5:
+        time.sleep(0.1)
+    # Cleanup is not absolution: the process outlived the window, so the run has
+    # a leak even though the suite can now continue.
+    detail = f"members={members}" if members is not None else ps_error
+    raise AssertionError(f"process group {pgid} outlived the run by {timeout}s: {detail}")
 
 
 class Terminal:
@@ -75,6 +116,13 @@ class Terminal:
         self.process = subprocess.Popen([str(binary), *args], cwd=cwd, env=env,
                                         stdin=self.slave, stdout=self.slave,
                                         stderr=self.slave, start_new_session=True)
+        # start_new_session makes the child a session and group leader, so its pid
+        # IS the group id and every descendant inherits it. This is the only
+        # handle we ever signal: ownership, not a command-line match. (A reaped
+        # group id could in principle be recycled; that needs the kernel to wrap
+        # its pid space inside the check window, and even then the group is not
+        # ours to kill — hence the check runs immediately after exit.)
+        self.pgid = self.process.pid
         self.capture = bytearray()
 
     def resize(self, width, height):
@@ -211,7 +259,7 @@ def cancellation_scenario(binary, root, scratch):
         terminal.finish()
     finally:
         terminal.close()
-    assert_no_leftover_processes(slow)
+    assert_no_leftover_processes(terminal.process)
 
 
 def run(binary, previews):

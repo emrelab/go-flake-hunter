@@ -324,6 +324,60 @@ jobs:
             -run 'TestP24ConcurrentDistinctWritersPublishOneDocument|TestP7_1' ./internal/cli/
           finish "$STAGE7_FAILED"
 
+      # P7-3: the resize assertion used to be absolute on every host. Windows
+      # sometimes returns TRUE from SetConsoleWindowInfo without moving srWindow
+      # (measured: 110x30 stayed). The resolution a real OS actually owes the test
+      # is the Size() contract, so it is checked every run; repeating the test
+      # shows whether the absolute path is exercised or the host refused.
+      - name: console resize - repeated on the native console (10x, windows only)
+        if: env.STAGE7_READY == '1' && !cancelled() && runner.os == 'Windows'
+        run: |
+          set -uo pipefail
+          . "$STAGE7_LOG_DIR/helper.sh"
+          STAGE7_FAILED=0
+          run_logged consolerepeat go test -count=10 -timeout=10m \
+            -run '^TestWindowsConsoleIntegration$' ./internal/terminal/
+          run_logged sizeoracle go test -count=1 -timeout=5m -v \
+            -run '^TestSizeOracleRejectsBufferAndOffByOne$' ./internal/terminal/
+          finish "$STAGE7_FAILED"
+
+      # A contract test that cannot fail is decoration. This mutates Size() to be
+      # off by one — wrong on every host, whatever the console decides to do about
+      # resizing — and requires the suite to reject it. The file is restored on the
+      # way out, so the rest of the job runs the real source.
+      - name: negative control - an off-by-one Size() must fail (windows only)
+        if: env.STAGE7_READY == '1' && !cancelled() && runner.os == 'Windows'
+        run: |
+          set -uo pipefail
+          . "$STAGE7_LOG_DIR/helper.sh"
+          src=internal/terminal/terminal_windows.go
+          backup="$RUNNER_TEMP/terminal_windows.go.orig"
+          cp "$src" "$backup"
+          restore() { cp "$backup" "$src"; }
+          trap restore EXIT
+          if ! grep -qF 'return int(info.Right - info.Left + 1), int(info.Bottom - info.Top + 1), err' "$src"; then
+            echo "NEGATIVE CONTROL FAIL: Size() no longer has the expected shape"
+            exit 93
+          fi
+          sed -i 's/return int(info.Right - info.Left + 1), int(info.Bottom - info.Top + 1), err/return int(info.Right-info.Left+2), int(info.Bottom-info.Top+2), err/' "$src"
+          set +e
+          go test -count=1 -timeout=5m -run '^TestWindowsConsoleIntegration$' ./internal/terminal/ \
+            > "$STAGE7_LOG_DIR/negctl.log" 2>&1
+          rc=$?
+          set -e
+          restore
+          trap - EXIT
+          if [ "$rc" -eq 0 ]; then
+            echo "NEGATIVE CONTROL FAILED: an off-by-one Size() passed the suite"
+            exit 1
+          fi
+          if ! grep -qE 'Size\(\) = [0-9]+x[0-9]+, srWindow|returned the buffer' "$STAGE7_LOG_DIR/negctl.log"; then
+            echo "NEGATIVE CONTROL: the mutant failed, but not on the size contract"
+            cat "$STAGE7_LOG_DIR/negctl.log"
+            exit 1
+          fi
+          echo "negative control: off-by-one Size() rejected (exit $rc)"
+
       - name: fixtures and build
         if: env.STAGE7_READY == '1' && !cancelled()
         run: |

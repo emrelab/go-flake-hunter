@@ -264,11 +264,22 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	t2j.Stdin = bytes.NewReader(stdout.Bytes())
 	var t2jOut bytes.Buffer
 	t2j.Stdout = &t2jOut
+	// Keep test2json's own diagnostics, bounded. Without them the error said only
+	// "conversion failed", which sent one investigation to the wrong layer: the
+	// tool's stderr is what names the real cause.
+	t2jErr := &cappedBuffer{limit: 2048}
+	t2j.Stderr = t2jErr
 	if err := t2j.Run(); err != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
 		}
-		return nil, domain.Wrap(domain.ErrIncomplete, "%s: test2json conversion failed; the run has no verdict", spec.Package)
+		detail := strings.TrimSpace(t2jErr.String())
+		if detail == "" {
+			detail = "no stderr"
+		}
+		return nil, domain.Wrap(domain.ErrIncomplete,
+			"%s: test2json conversion failed; the run has no verdict (%v): %s",
+			spec.Package, err, firstLines(detail, 3))
 	}
 	parsedOut := t2jOut.Bytes()
 
@@ -650,4 +661,35 @@ func (c *Compiled) importPath(ctx context.Context, pkgDir string) (string, error
 	c.importPaths[pkgDir] = ip
 	c.importPathMu.Unlock()
 	return ip, nil
+}
+
+// cappedBuffer keeps the first limit bytes written to it and remembers that it
+// dropped the rest. It always reports a full write: a child that saw a short
+// write would fail for our reason, not its own.
+type cappedBuffer struct {
+	buf     bytes.Buffer
+	limit   int
+	dropped bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.limit - c.buf.Len()
+	if room <= 0 {
+		c.dropped = true
+		return len(p), nil
+	}
+	if len(p) > room {
+		c.buf.Write(p[:room])
+		c.dropped = true
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	if c.dropped {
+		return c.buf.String() + " [truncated]"
+	}
+	return c.buf.String()
 }

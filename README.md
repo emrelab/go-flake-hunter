@@ -9,7 +9,7 @@
 
 > Reproduce the flake in 30 seconds instead of 30 minutes — and leave a permanent regression test in the repo.
 
-405 tests + 2 fuzz targets · CI on linux/macos/windows + a nightly sweep · zero dependencies ·
+408 tests + 2 fuzz targets · CI on linux/macos/windows + a nightly sweep · zero dependencies ·
 eight real upstream flake cases reduced to witnesses ([evidence](docs/real-world/README.md))
 
 Fixes found this way are merged upstream: [tailscale/tailscale#22408 and
@@ -137,6 +137,10 @@ func TestFlakeRegression_TestVictim(t *testing.T) {
 	t.Run("victim/TestVictim", TestVictim)
 }
 ```
+
+The 408 in the header is what `go test -list` reports on Unix. Eight tests carry
+a `//go:build windows` tag (six SARIF share-mode tests, the native console test and
+its size oracle) because they need a real Windows console; Windows counts 416.
 
 The price of the build tag: `go test ./...` does not see it. In exchange the
 default suite neither slows down nor turns red. The test **will be red** right

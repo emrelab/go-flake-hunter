@@ -11,6 +11,53 @@ import (
 	"unsafe"
 )
 
+// consoleBufferInfo mirrors CONSOLE_SCREEN_BUFFER_INFO: two COORDs of int16,
+// a WORD of attributes, an inclusive SMALL_RECT, then the maximum window COORD.
+type consoleBufferInfo struct {
+	SizeX, SizeY, CursorX, CursorY       int16
+	Attributes                           uint16
+	Left, Top, Right, Bottom, MaxX, MaxY int16
+}
+
+// windowDimsFrom is the oracle: the visible window is inclusive on both edges.
+func windowDimsFrom(info consoleBufferInfo) (int, int) {
+	return int(info.Right - info.Left + 1), int(info.Bottom - info.Top + 1)
+}
+
+var setWindow = console.NewProc("SetConsoleWindowInfo")
+var getWindow = console.NewProc("GetConsoleWindow")
+
+// The oracle has to be right, or the contract check above proves nothing. These
+// are the two mistakes Size() could make: returning the buffer, or forgetting
+// that srWindow is inclusive.
+func TestSizeOracleRejectsBufferAndOffByOne(t *testing.T) {
+	cases := []struct {
+		name         string
+		info         consoleBufferInfo
+		wantW, wantH int
+	}{
+		{"buffer wider than window", consoleBufferInfo{SizeX: 110, SizeY: 30, Right: 79, Bottom: 24}, 80, 25},
+		{"window fills buffer", consoleBufferInfo{SizeX: 80, SizeY: 25, Right: 79, Bottom: 24}, 80, 25},
+		{"window offset in the buffer", consoleBufferInfo{SizeX: 200, SizeY: 100, Left: 5, Top: 10, Right: 84, Bottom: 34}, 80, 25},
+		{"single cell", consoleBufferInfo{SizeX: 1, SizeY: 1}, 1, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, h := windowDimsFrom(tc.info)
+			if w != tc.wantW || h != tc.wantH {
+				t.Fatalf("oracle = %dx%d, want %dx%d", w, h, tc.wantW, tc.wantH)
+			}
+			// The buffer answer must not be what the oracle returns.
+			if int(tc.info.SizeX) == tc.wantW && int(tc.info.SizeY) == tc.wantH {
+				return
+			}
+			if w == int(tc.info.SizeX) && h == int(tc.info.SizeY) {
+				t.Fatalf("oracle returned the buffer %dx%d", w, h)
+			}
+		})
+	}
+}
+
 func TestWindowsConsoleIntegration(t *testing.T) {
 	if os.Getenv("GFH_CONSOLE_HELPER") != "1" {
 		if testing.Short() {
@@ -72,15 +119,64 @@ func TestWindowsConsoleIntegration(t *testing.T) {
 			if readMode(out)&0x4 == 0 {
 				t.Error("VT output disabled")
 			}
-			for _, dimensions := range [][2]int16{{80, 25}, {70, 20}} {
-				window := struct{ Left, Top, Right, Bottom int16 }{Right: dimensions[0] - 1, Bottom: dimensions[1] - 1}
-				if err := consoleCall(console.NewProc("SetConsoleWindowInfo"), out.Fd(), 1, uintptr(unsafe.Pointer(&window))); err != nil {
+			// Size() must report the WINDOW rectangle, not the buffer.
+			//
+			// CONSOLE_SCREEN_BUFFER_INFO carries both: dwSize is the buffer,
+			// srWindow is the visible window with inclusive bounds. A buffer-sized
+			// or off-by-one answer is a real bug, and the oracle below catches
+			// either one on every host, resizable or not.
+			oracle := func() consoleBufferInfo {
+				t.Helper()
+				var info consoleBufferInfo
+				if err := consoleCall(getSize, out.Fd(), uintptr(unsafe.Pointer(&info))); err != nil {
 					t.Fatal(err)
 				}
+				return info
+			}
+			checkSize := func(info consoleBufferInfo) {
+				t.Helper()
+				wantW, wantH := windowDimsFrom(info)
 				w, h, err := session.Size()
-				if err != nil || w != int(dimensions[0]) || h != int(dimensions[1]) {
-					t.Fatalf("console resize: got %dx%d, want %dx%d (%v)", w, h, dimensions[0], dimensions[1], err)
+				if err != nil {
+					t.Fatal(err)
 				}
+				if w != wantW || h != wantH {
+					t.Fatalf("Size() = %dx%d, srWindow = %dx%d", w, h, wantW, wantH)
+				}
+				if (int(info.SizeX) != wantW || int(info.SizeY) != wantH) && w == int(info.SizeX) && h == int(info.SizeY) {
+					t.Fatalf("Size() returned the buffer %dx%d, not the window %dx%d", info.SizeX, info.SizeY, wantW, wantH)
+				}
+			}
+			info := oracle()
+			checkSize(info)
+
+			// Resizing is the host's business. Microsoft documents that
+			// SetConsoleWindowInfo fails when the rectangle leaves the screen
+			// buffer; here it stays inside, so a TRUE return means it was applied.
+			// A console with no window (pseudoconsole) or a maximized one can still
+			// ignore it — measured on windows-2025, where srWindow stayed 110x30.
+			// That is recorded as a host limitation; the Size() contract above is
+			// still enforced, so a wrong size cannot pass on any host.
+			applied := 0
+			for _, dimensions := range [][2]int16{{80, 25}, {70, 20}} {
+				window := struct{ Left, Top, Right, Bottom int16 }{Right: dimensions[0] - 1, Bottom: dimensions[1] - 1}
+				if err := consoleCall(setWindow, out.Fd(), 1, uintptr(unsafe.Pointer(&window))); err != nil {
+					t.Fatalf("SetConsoleWindowInfo(%dx%d): %v", dimensions[0], dimensions[1], err)
+				}
+				info = oracle()
+				w, h := windowDimsFrom(info)
+				if w == int(dimensions[0]) && h == int(dimensions[1]) {
+					applied++
+					checkSize(info)
+					continue
+				}
+				hwnd, _, _ := getWindow.Call()
+				t.Logf("console host ignored %dx%d: srWindow=%dx%d buffer=%dx%d hwnd=%#x",
+					dimensions[0], dimensions[1], w, h, info.SizeX, info.SizeY, hwnd)
+				checkSize(info)
+			}
+			if applied == 0 {
+				t.Logf("no resize was observable on this console host; Size() was still verified against srWindow")
 			}
 
 			records := []consoleRecord{
