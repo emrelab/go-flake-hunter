@@ -26,7 +26,9 @@ import (
 //
 // Giving up is safe: every unsuccessful attempt leaves the previous document
 // byte-identical, because the new document only ever appears through a completed
-// rename.
+// rename. Windows documents the replace but not atomicity for MoveFileEx, so the
+// tests assert what a runner showed — a published path holds exactly one writer's
+// complete document — and not a platform-wide guarantee.
 //
 // The budget is a judgement backed by the tests that bracket it: a reader
 // released after 60ms succeeds well inside it, and a reader held for seconds
@@ -86,8 +88,14 @@ func isTransientShareErr(err error) bool {
 }
 
 // transientShareErr names the two codes a concurrent handle produces. Everything
-// else — a bad path, a full disk, a denied ACL — is permanent, and retrying it
-// would only delay the error the caller needs to see.
+// else — a bad path, a full disk — is permanent, and retrying it would only delay
+// the error the caller needs to see.
+//
+// ERROR_ACCESS_DENIED does not prove contention: a denied ACL produces the same
+// code, and telling the two apart takes the security descriptor, not the errno. A
+// real ACL denial is therefore retried as well, for at most one budget, and the
+// original error is what reaches the caller. The tests show the error survives
+// that wait; they do not show every ACL failure is caught on the first attempt.
 func transientShareErr(errno syscall.Errno) bool {
 	return errno == errAccessDenied || errno == errSharingViolation
 }

@@ -233,19 +233,77 @@ func TestP7_1PublishGivesUpWithinTheBudget(t *testing.T) {
 	}
 }
 
-// TestP7_1WorstCasePublishIsBounded states the cost a permanently contended
-// document can impose, because one publish touches the target twice: the
-// mode-inheriting open and the replace. Each has its own budget, so the ceiling
-// per publish is two budgets — under a second, which is the whole point of the
-// bound. A longer budget would turn one held handle into a stalled run.
-func TestP7_1WorstCasePublishIsBounded(t *testing.T) {
+// TestP7_1BudgetDesignIsBounded states the cost a permanently contended document
+// can impose, because one publish touches the target twice: the mode-inheriting
+// open and the replace. Each has its own budget, so the ceiling per publish is two
+// budgets — under a second, which is the whole point of the bound. A longer budget
+// would turn one held handle into a stalled run.
+//
+// This checks the constants, not the clock; the wall-clock claim belongs to
+// TestP7_1BothCallSitesBlockedCostOneBudgetEach.
+func TestP7_1BudgetDesignIsBounded(t *testing.T) {
 	const worstCase = 2 * sarifReplaceBudget
-	t.Logf("budget per call site: %s; worst case per publish: %s", sarifReplaceBudget, worstCase)
+	t.Logf("budget per call site: %s; design worst case per publish: %s", sarifReplaceBudget, worstCase)
 	if worstCase > time.Second {
 		t.Fatalf("worst-case publish cost %s exceeds one second", worstCase)
 	}
 	if sarifReplaceStep <= 0 || sarifReplaceStep >= sarifReplaceBudget {
 		t.Fatalf("step %s is not a usable fraction of the budget %s", sarifReplaceStep, sarifReplaceBudget)
+	}
+}
+
+// holdWithoutWrite denies write and delete sharing, so both call sites fail:
+// the mode-inheriting open cannot get write access and the rename cannot replace.
+// This is the only way to observe the two budgets together.
+func holdWithoutWrite(t *testing.T, path string) syscall.Handle {
+	t.Helper()
+	p, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := syscall.CreateFile(p,
+		syscall.GENERIC_READ,
+		fileShareRead, // neither write nor delete
+		nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("open %s read-only: %v", path, err)
+	}
+	t.Cleanup(func() { _ = syscall.CloseHandle(h) })
+	return h
+}
+
+// TestP7_1BothCallSitesBlockedCostOneBudgetEach measures what the design budget
+// only predicts: with both call sites blocked, a publish gives up in about two
+// budgets and reports the real error. It also bounds the sleep inside the loop —
+// a retry that ignores the step would blow past the ceiling.
+func TestP7_1BothCallSitesBlockedCostOneBudgetEach(t *testing.T) {
+	dir := t.TempDir()
+	target, previous := seededDocument(t, dir)
+	_ = holdWithoutWrite(t, target)
+
+	started := time.Now()
+	err := writeSARIFSideFile(target, nil)
+	elapsed := time.Since(started)
+
+	if err == nil {
+		t.Fatal("a document held without write or delete sharing must fail the publish")
+	}
+	// Two budgets plus scheduling slack, and never the unbounded wait the retry
+	// would become if the budget or the step were wrong.
+	if ceiling := 2*sarifReplaceBudget + 400*time.Millisecond; elapsed > ceiling {
+		t.Fatalf("giving up took %s, want <= %s", elapsed, ceiling)
+	}
+	if floor := sarifReplaceBudget / 2; elapsed < floor {
+		t.Fatalf("gave up after %s, too fast to have retried at all (budget %s)", elapsed, sarifReplaceBudget)
+	}
+	t.Logf("both call sites blocked: gave up after %s (2 x %s budget)", elapsed, sarifReplaceBudget)
+
+	got, readErr := os.ReadFile(target)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !bytes.Equal(got, previous) {
+		t.Fatalf("a failed publish changed the document: %q", got)
 	}
 }
 
