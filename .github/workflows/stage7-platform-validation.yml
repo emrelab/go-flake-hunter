@@ -335,8 +335,16 @@ jobs:
           set -uo pipefail
           . "$STAGE7_LOG_DIR/helper.sh"
           STAGE7_FAILED=0
-          run_logged consolerepeat go test -count=10 -timeout=10m \
+          # -v is not decoration: without it a pattern that selects nothing looks
+          # exactly like ten passes, and the count is the point of this step.
+          run_logged consolerepeat go test -count=10 -v -timeout=10m \
             -run '^TestWindowsConsoleIntegration$' ./internal/terminal/
+          passes=$(grep -cE '^--- PASS: TestWindowsConsoleIntegration' "$STAGE7_LOG_DIR/consolerepeat.log" || true)
+          echo "console test passes: $passes"
+          if [ "$passes" -ne 10 ]; then
+            echo "FAIL: expected 10 passes of TestWindowsConsoleIntegration, saw $passes"
+            STAGE7_FAILED=$((STAGE7_FAILED + 1))
+          fi
           run_logged sizeoracle go test -count=1 -timeout=5m -v \
             -run '^TestSizeOracleRejectsBufferAndOffByOne$' ./internal/terminal/
           finish "$STAGE7_FAILED"
