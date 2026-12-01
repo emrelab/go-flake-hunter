@@ -311,11 +311,43 @@ jobs:
           set -uo pipefail
           . "$STAGE7_LOG_DIR/helper.sh"
           STAGE7_FAILED=0
+          if [ "$RUNNER_OS" = Windows ]; then
+            cat > internal/cli/stage8_windows_tui_test.go <<'GO'
+          package cli
+
+          import (
+              "context"
+              "io"
+              "strings"
+              "testing"
+              "time"
+          )
+
+          func TestStage8WindowsTUISummary(t *testing.T) {
+              report := `{"flakes":[],"packages":[{"package":"a","test":"TestA","status":"incomplete"},{"package":"b","test":"TestB","status":"incomplete"},{"package":"c","status":"package-failed"},{"package":"d","status":"skipped"}],"runs":4}`
+              task := &tuiTask{kind: "scan", started: time.Now(), seen: map[string]bool{}}
+              execute := func(_ context.Context, _ []string, out IO) int {
+                  _, _ = io.WriteString(out.Stdout, report)
+                  return 7
+              }
+              cfg := tuiConfig{budget: 200, jobs: 1, timeout: time.Minute}
+              res := tuiRunTask(t.Context(), tuiRequest{kind: "scan"}, cfg, nil, task, execute)
+              if res.code != 7 || !strings.Contains(res.notice, "2 incomplete runs, 1 package failure") || !strings.Contains(res.notice, "1 skipped tests") {
+                  t.Fatalf("incomplete/failed scan summary: exit %d, %q", res.code, res.notice)
+              }
+          }
+          GO
+            trap 'rm -f internal/cli/stage8_windows_tui_test.go' EXIT
+          fi
           run_logged targeted_serial go test -count=1 -p 1 -v -timeout=20m \
-            -run '^Test(ReplayCrossBinaryPolluterSkipIsIncomplete|ReplaySamePackagePolluterSkipIsIncomplete|ReplayCrossClausePolluterSkipIsIncomplete|ReplayPartiallyCompletedRoundsAreNotAllRounds|ReplayValidZeroOfThreeStaysCompleted|ConverterRetriesOnlyTextBusyStart|ConverterRecoversFromRealTextBusy|Test2JSONCancellationKeepsItsIdentity|TUISummaryReportsIncompleteAndFailedRuns)$' ./internal/...
+            -run '^Test(ReplayCrossBinaryPolluterSkipIsIncomplete|ReplaySamePackagePolluterSkipIsIncomplete|ReplayCrossClausePolluterSkipIsIncomplete|ReplayPartiallyCompletedRoundsAreNotAllRounds|ReplayValidZeroOfThreeStaysCompleted|ConverterRetriesOnlyTextBusyStart|ConverterRecoversFromRealTextBusy|Test2JSONCancellationKeepsItsIdentity|TUISummaryReportsIncompleteAndFailedRuns|Stage8WindowsTUISummary)$' ./internal/...
           record_skips "$STAGE7_LOG_DIR/targeted_serial.log"
-          required='TestReplayCrossBinaryPolluterSkipIsIncomplete TestReplaySamePackagePolluterSkipIsIncomplete TestReplayCrossClausePolluterSkipIsIncomplete TestReplayPartiallyCompletedRoundsAreNotAllRounds TestReplayValidZeroOfThreeStaysCompleted TestTest2JSONCancellationKeepsItsIdentity TestTUISummaryReportsIncompleteAndFailedRuns'
-          if [ "$RUNNER_OS" != Windows ]; then required="$required TestConverterRetriesOnlyTextBusyStart"; fi
+          required='TestReplayCrossBinaryPolluterSkipIsIncomplete TestReplaySamePackagePolluterSkipIsIncomplete TestReplayCrossClausePolluterSkipIsIncomplete TestReplayPartiallyCompletedRoundsAreNotAllRounds TestReplayValidZeroOfThreeStaysCompleted TestTest2JSONCancellationKeepsItsIdentity'
+          if [ "$RUNNER_OS" != Windows ]; then
+            required="$required TestConverterRetriesOnlyTextBusyStart TestTUISummaryReportsIncompleteAndFailedRuns"
+          else
+            required="$required TestStage8WindowsTUISummary"
+          fi
           if [ "$RUNNER_OS" = Linux ]; then required="$required TestConverterRecoversFromRealTextBusy"; fi
           for name in $required; do
             if ! grep -qE "^--- PASS: ${name} \(" "$STAGE7_LOG_DIR/targeted_serial.log"; then
