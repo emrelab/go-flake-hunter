@@ -268,11 +268,20 @@ func Write(c domain.Capsule, clause string, opt Options) (string, error) {
 		if err != nil {
 			return "", domain.Wrap(domain.ErrInternal, "cannot create %s: %v", name, err)
 		}
-		if _, err := f.Write(src); err != nil {
-			_ = f.Close()
+		created, statErr := f.Stat()
+		_, writeErr := f.Write(src)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			// A truncated test file breaks the user's build, and the next run
+			// would read its header as ours. Delete what this call created,
+			// unless another writer replaced it in the meantime.
+			if statErr == nil {
+				if cur, lerr := os.Lstat(path); lerr == nil && os.SameFile(created, cur) {
+					_ = os.Remove(path)
+				}
+			}
 			return "", domain.Wrap(domain.ErrInternal, "cannot write %s: %v", name, err)
 		}
-		return path, f.Close()
+		return path, nil
 	}
 	if err != nil {
 		return "", err

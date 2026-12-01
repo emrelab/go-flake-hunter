@@ -138,7 +138,11 @@ type scanner struct {
 	// A verdict that silently drops a third of the repository is the false
 	// clean this project exists to prevent, so the summary has to carry them.
 	skipped []string
-	cwd     string
+	// skippedTests names the tests that did not run under the scan's flags
+	// (t.Skip). They are not incomplete and not flakes: the report says so
+	// instead of hiding them behind "no flake".
+	skippedTests []string
+	cwd          string
 	// scanned counts the tests this run examined; the clean-scan summary is
 	// one line per probe, so the count has to come from here, not from the
 	// per-test blocks that no longer print (B13).
@@ -259,6 +263,12 @@ func (s *scanner) writeCleanSummary(w io.Writer, packages int) {
 			_, _ = fmt.Fprintf(w, "    %s\n", sk)
 		}
 	}
+	if len(s.skippedTests) > 0 {
+		_, _ = fmt.Fprintf(w, "  skipped, did not run under these flags: %d test(s)\n", len(s.skippedTests))
+		for _, name := range s.skippedTests {
+			_, _ = fmt.Fprintf(w, "    %s\n", name)
+		}
+	}
 }
 
 // emit renders or collects one capsule.
@@ -289,17 +299,120 @@ func (s *scanner) flush() error {
 			return err
 		}
 	}
-	if s.o.sarifPath != "" && s.o.format != "sarif" {
-		f, err := os.Create(s.o.sarifPath)
+	// --sarif is a side document "for any format", including --format=sarif:
+	// skipping it there left the flag silently doing nothing while the run
+	// exited 0.
+	if s.o.sarifPath != "" {
+		return writeSARIFSideFile(s.o.sarifPath, s.collected)
+	}
+	return nil
+}
+
+// writeSARIFSideFile replaces path atomically. A failed write must not leave a
+// half document where the consumer expects one, nor destroy the last good one;
+// a reader never observes a partial file. Same contract as the generated
+// regression test (GFH-14).
+func writeSARIFSideFile(path string, flakes []domain.Capsule) error {
+	target, previous, err := sarifTarget(path)
+	if err != nil {
+		return fmt.Errorf("sarif file: %w", err)
+	}
+	// A private staging directory lets OpenFile apply the real process umask
+	// at creation without exposing an incomplete document.
+	stage, err := os.MkdirTemp(filepath.Dir(target), ".sarif-*")
+	if err != nil {
+		return fmt.Errorf("sarif file: %w", err)
+	}
+	defer func() { _ = os.Remove(stage) }()
+	// Even a mask that removes owner permissions must allow private staging.
+	if err := os.Chmod(stage, 0o700); err != nil {
+		return fmt.Errorf("sarif file: %w", err)
+	}
+	tmp := filepath.Join(stage, "report")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		return fmt.Errorf("sarif file: %w", err)
+	}
+	defer func() { _ = os.Remove(tmp) }()
+	writeErr := report.SARIF(f, flakes, Version)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return fmt.Errorf("sarif file: %w", err)
+	}
+
+	// Another writer may have published a complete regular document here.
+	// Honor its current permissions and keep the last successful rename.
+	current, info, err := sarifTarget(path)
+	if err != nil {
+		return fmt.Errorf("sarif file: %w", err)
+	}
+	if current != target || (previous != nil && info == nil) {
+		return fmt.Errorf("sarif file: target changed during write")
+	}
+	if info != nil {
+		// Rename itself checks only directory permissions.
+		existing, err := openExisting(target)
 		if err != nil {
 			return fmt.Errorf("sarif file: %w", err)
 		}
-		// A close failure after a successful write is not actionable: the
-		// SARIF document already reached the file. Say so instead of hiding it.
-		defer func() { _ = f.Close() }()
-		return report.SARIF(f, s.collected, Version)
+		st, statErr := existing.Stat()
+		if err := errors.Join(statErr, existing.Close()); err != nil {
+			return fmt.Errorf("sarif file: %w", err)
+		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("sarif file: target changed during write")
+		}
+		if err := os.Chmod(tmp, st.Mode().Perm()); err != nil {
+			return fmt.Errorf("sarif file: %w", err)
+		}
+	}
+	// A replace, not a write: the new document appears only through a completed
+	// rename, so a failed attempt never exposes a partial file. On Windows a
+	// concurrent reader makes that rename fail (see replacePublish); elsewhere it
+	// is the same single os.Rename.
+	if err := replacePublish(tmp, target); err != nil {
+		return fmt.Errorf("sarif file: %w", err)
 	}
 	return nil
+}
+
+// Resolve each existing parent before interpreting a relative link (including
+// '..'). The last component may be missing, just as it can be with os.Create.
+func sarifTarget(path string) (string, os.FileInfo, error) {
+	for range 40 {
+		dir, name := filepath.Split(path)
+		if name == "" || name == "." || name == ".." {
+			return "", nil, fmt.Errorf("expected a file at %q", path)
+		}
+		if dir == "" {
+			dir = "."
+		}
+		parent, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", nil, err
+		}
+		target := filepath.Join(parent, name)
+		info, err := os.Lstat(target)
+		if os.IsNotExist(err) {
+			return target, nil, nil
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		if info.Mode().IsRegular() {
+			return target, info, nil
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return "", nil, fmt.Errorf("expected a regular file at %q", target)
+		}
+		path, err = os.Readlink(target)
+		if err != nil {
+			return "", nil, err
+		}
+		if !filepath.IsAbs(path) {
+			path = parent + string(os.PathSeparator) + path
+		}
+	}
+	return "", nil, fmt.Errorf("too many symbolic links at %q", path)
 }
 
 // relDir is the package path as a command printed in the capsule can use it:
@@ -393,6 +506,9 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 		s.scanned++
 		res, err := s.registry.Run(ctx, probe.Target{Test: t, Dir: dir, Facts: pkgFacts, Progress: func(phase string) { s.progress.update(relDir, phase+" / "+t.Name) }}, s.runner)
 		s.noteAttempts(res)
+		// stopCause is set when the scan must stop but a measured candidate is
+		// written first; the capsule is emitted on the normal path below.
+		var stopCause error
 		switch {
 		case errors.Is(err, domain.ErrBrokenTest):
 			s.broken = true
@@ -412,6 +528,14 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 			return err
 		case errors.Is(err, domain.ErrNotReproducible) && res != nil && res.Suspected != nil:
 			res.Witness = res.Suspected
+		case errors.Is(err, domain.ErrTestSkipped):
+			// The test does not run under these flags (typically --short): no
+			// hypothesis can observe it, so it is a verdict about the test, not
+			// an unfinished scan. Its one observation run is already counted.
+			s.results = append(s.results, domain.PackageResult{Package: t.Package, Test: t.Name, Status: domain.RunSkipped})
+			s.skippedTests = append(s.skippedTests, t.Package+":"+t.Name)
+			_, _ = fmt.Fprintf(s.out.Stderr, "%s:%s: skipped (did not run under these flags)\n", t.Package, t.Name)
+			continue
 		case errors.Is(err, probe.ErrNotReproduced):
 			// Always write: "no flake" alone hides the difference between
 			// "nothing is wrong" and "this probe cannot see this class".
@@ -423,6 +547,15 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 			}
 			continue
 		case stopped(ctx, err):
+			// A budget/cancel stop does not erase what was already measured: a
+			// 2/3 candidate is real evidence. Write it as suspected (never
+			// confirmed), then let the stop decide the exit code. With no
+			// candidate the old behaviour stands: an empty partial capsule.
+			if res != nil && res.Suspected != nil {
+				res.Witness = res.Suspected
+				stopCause = err
+				break
+			}
 			// Budget/cancel: not finding the thing is not an answer, it is an
 			// interruption. A partial capsule is written and the exit code says so.
 			return s.writePartial(ctx, t, dir, relDir, res, err)
@@ -462,6 +595,12 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 		if c.Status == domain.StatusSuspected {
 			s.suspected++
 			c.Note = "partial reproduction; not confirmed and excluded from the CI flake gate and baseline"
+			if stopCause != nil {
+				// Both facts matter: the evidence is real, and the scan did not
+				// finish. Neither one replaces the other.
+				c.Note = fmt.Sprintf("partial reproduction; not confirmed and excluded from the CI flake gate and baseline (scan stopped: %s)",
+					partialNote(stopCause, s.o))
+			}
 		}
 		store := capsule.NewStore(capsuleDir(s.o.dir, dir))
 		c.Repro.Command = reproCommand(c, store.Path(c.ID), dir, s.o.polluterDir)
@@ -489,6 +628,9 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 		}
 		if err := s.emit(c); err != nil {
 			return err
+		}
+		if stopCause != nil {
+			return stopCause
 		}
 		if (s.o.format == "" || s.o.format == "text") && c.Status == domain.StatusConfirmed && !c.Witness.CrossBinary && !c.Witness.CrossClause {
 			_, _ = fmt.Fprintf(s.out.Stdout, "\n  next: go-flake-hunter compile %s --pkg %s --verify\n", quoteArg(path), quoteArg(dir))
@@ -690,6 +832,12 @@ func hunt(ctx context.Context, args []string, out IO) error {
 			_, _ = fmt.Fprintf(out.Stdout, "\nScan summary: %d confirmed, %d suspected, %d broken; %d packages incomplete\n  %d tests, %d/%d runs, %s\n", s.found, s.suspected, s.brokenCount, len(s.skipped), s.scanned, s.budget.Runs(), s.budget.MaxRuns, time.Since(s.started).Round(time.Millisecond))
 			for _, skipped := range s.skipped {
 				_, _ = fmt.Fprintf(out.Stdout, "  incomplete: %s\n", skipped)
+			}
+			if len(s.skippedTests) > 0 {
+				_, _ = fmt.Fprintf(out.Stdout, "  skipped, did not run under these flags: %d test(s)\n", len(s.skippedTests))
+				for _, name := range s.skippedTests {
+					_, _ = fmt.Fprintf(out.Stdout, "    %s\n", name)
+				}
 			}
 		}
 	}

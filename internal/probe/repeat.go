@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
 	"github.com/emrelab/go-flake-hunter/internal/gotest"
@@ -60,7 +61,11 @@ func (p Repeat) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain
 		if rep.Passed(tgt.Test.Name) {
 			return nil, ErrNotReproduced
 		}
-		return nil, domain.Wrap(domain.ErrNotReproduced, "%s skipped instead of running; no repeat evidence", tgt.Test.Name)
+		// Measured SKIP: the test did not run under these flags. Do not claim
+		// any other hypothesis will see the same absence — it may use a
+		// different parallelism or count — so report the condition, not a
+		// universal verdict.
+		return nil, fmt.Errorf("%s skipped with -count=%d at the default parallelism: %w", tgt.Test.Name, count, domain.ErrTestSkipped)
 	}
 
 	// It failed. Broken or flaky? A single run decides: broken tests fail

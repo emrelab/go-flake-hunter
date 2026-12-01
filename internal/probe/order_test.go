@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -190,17 +191,22 @@ func TestOrderRetainsPartialVerificationAsSuspected(t *testing.T) {
 					}
 					return gotest.Result(s, map[string]domain.Status{domain.WitnessSubtest(name, "TestVictim"): status}), nil
 				}
+				if s.ShuffleSeed != 0 {
+					res := gotest.Result(s, map[string]domain.Status{"TestVictim": domain.StatusPass})
+					res.Order = []string{"TestVictim", "TestPolluter"}
+					return res, nil
+				}
 				res := gotest.Result(s, map[string]domain.Status{"TestVictim": domain.StatusFail})
 				res.Order = []string{"TestPolluter", "TestVictim"}
 				return res, nil
 			}}
-			w, err := probe.Order{Verify: 3}.Probe(context.Background(), tgt, fake)
+			w, err := probe.Order{Seeds: []int64{1}, Verify: 3}.Probe(context.Background(), tgt, fake)
 			if rounds != 3 {
 				t.Fatalf("verification stopped early: %d", rounds)
 			}
 			switch failures {
 			case 0:
-				if w != nil || !errors.Is(err, domain.ErrNotReproducible) {
+				if w != nil || !errors.Is(err, domain.ErrNotReproduced) {
 					t.Fatalf("zero reproduction retained: %+v %v", w, err)
 				}
 			case 2:
@@ -231,10 +237,53 @@ func TestCrossClauseKeepsObservedShuffleSeed(t *testing.T) {
 	if err != nil || w == nil || !w.CrossClause || w.Seed != 21 {
 		t.Fatalf("seeded witness=%+v %v", w, err)
 	}
+	var isolated, selected int
 	for _, s := range fake.Runs() {
-		if s.RunRegex != "" && s.ShuffleSeed != 21 {
-			t.Fatalf("selected replay lost seed: %+v", s)
+		switch s.RunRegex {
+		case "^TestVictim$":
+			isolated++
+			if s.ShuffleSeed != 0 {
+				t.Fatalf("isolation unexpectedly shuffled: %+v", s)
+			}
+		case domain.SelectionRegex(*w):
+			selected++
+			if s.ShuffleSeed != 21 {
+				t.Fatalf("selected replay lost seed: %+v", s)
+			}
+		case "":
+		default:
+			t.Fatalf("unexpected selector: %+v", s)
 		}
+	}
+	if isolated != 1 || selected != 3 {
+		t.Fatalf("wanted one isolation run and three verification rounds, got %d and %d", isolated, selected)
+	}
+}
+
+func TestOrderRequiresAnIsolatedPassBeforeConfirmingShuffle(t *testing.T) {
+	tgt := probe.Target{Dir: t.TempDir(), Test: domain.TestID{Name: "TestVictim"}, Facts: facts.PkgFacts{
+		Clause: map[string]string{"TestVictim": "p", "TestPolluter": "p"},
+	}}
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		if s.RunRegex == "^TestVictim$" {
+			return gotest.Result(s, map[string]domain.Status{"TestVictim": domain.StatusSkip}), nil
+		}
+		if s.Source != "" {
+			return gotest.Result(s, map[string]domain.Status{
+				domain.WitnessSubtest(domain.WitnessFuncName, "TestVictim"): domain.StatusFail,
+			}), nil
+		}
+		status, order := domain.StatusPass, []string{"TestVictim", "TestPolluter"}
+		if s.ShuffleSeed != 0 {
+			status, order = domain.StatusFail, []string{"TestPolluter", "TestVictim"}
+		}
+		res := gotest.Result(s, map[string]domain.Status{"TestVictim": status})
+		res.Order = order
+		return res, nil
+	}}
+	w, err := (probe.Order{Seeds: []int64{1}}).Probe(t.Context(), tgt, fake)
+	if w != nil || !errors.Is(err, domain.ErrNotReproduced) {
+		t.Fatalf("shuffled failure with skipped isolation yielded witness=%+v err=%v", w, err)
 	}
 }
 
@@ -441,5 +490,120 @@ func TestOrderTriesNextSeedAfterUnshrinkableFailure(t *testing.T) {
 	}
 	if len(w.Polluters) != 1 || w.Polluters[0].Name != "TestPolluter" {
 		t.Fatalf("polluters = %v, want [TestPolluter]", w.Polluters)
+	}
+}
+
+func TestOrderContinuesAfterUnconfirmedShuffle(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstFailures int
+		laterConfirms bool
+	}{
+		{"zero then confirmed", 0, true},
+		{"partial then confirmed", 1, true},
+		{"partial survives", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tgt := probe.Target{Dir: t.TempDir(), Test: domain.TestID{Name: "TestVictim"}, Facts: facts.PkgFacts{
+				Clause: map[string]string{"TestVictim": "p", "TestFirst": "p", "TestSecond": "p"},
+			}}
+			firstRounds := 0
+			triedSecond := false
+			fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+				if s.Source != "" {
+					src, err := os.ReadFile(filepath.Join(tgt.Dir, domain.WitnessFileName("search")))
+					if err != nil {
+						return nil, err
+					}
+					status := domain.StatusFail
+					if strings.Contains(string(src), domain.PolluterLabel("TestFirst")) {
+						firstRounds++
+						if firstRounds > tc.firstFailures {
+							status = domain.StatusPass
+						}
+					}
+					return gotest.Result(s, map[string]domain.Status{
+						domain.WitnessSubtest(domain.WitnessFuncName, "TestVictim"): status,
+					}), nil
+				}
+				status, order := domain.StatusPass, []string{"TestVictim", "TestFirst", "TestSecond"}
+				switch s.ShuffleSeed {
+				case 1:
+					status, order = domain.StatusFail, []string{"TestFirst", "TestVictim", "TestSecond"}
+				case 2:
+					triedSecond = true
+					order = []string{"TestSecond", "TestVictim", "TestFirst"}
+					if tc.laterConfirms {
+						status = domain.StatusFail
+					}
+				}
+				res := gotest.Result(s, map[string]domain.Status{"TestVictim": status})
+				res.Order = order
+				return res, nil
+			}}
+			w, err := (probe.Order{Seeds: []int64{1, 2}, Verify: 2}).Probe(t.Context(), tgt, fake)
+			if !triedSecond || firstRounds != 2 || w == nil || len(w.Polluters) != 1 {
+				t.Fatalf("second seed tried=%t, first verification rounds=%d, witness=%+v, err=%v", triedSecond, firstRounds, w, err)
+			}
+			if tc.laterConfirms {
+				if err != nil || w.Verification != nil || w.Polluters[0].Name != "TestSecond" {
+					t.Fatalf("want confirmed second witness, got %+v, err=%v", w, err)
+				}
+			} else if !errors.Is(err, domain.ErrNotReproducible) || w.Polluters[0].Name != "TestFirst" ||
+				w.Verification == nil || w.Verification.Runs != 2 || w.Verification.Failures != 1 {
+				t.Fatalf("want first witness with 1/2 verification, got %+v, err=%v", w, err)
+			}
+		})
+	}
+}
+
+// A skip is a fact about the conditions this probe observed. When every
+// measured permutation skipped, order reports the skip instead of "this class
+// does not explain it"; the registry needs that distinction to keep the
+// "skipped" report status without cancelling other hypotheses.
+func TestOrderReportsSkipAfterEveryMeasuredOrderSkipped(t *testing.T) {
+	tgt := probe.Target{
+		Test: domain.TestID{Package: "p", Name: "TestVictim"},
+		Dir:  t.TempDir(),
+		Facts: facts.PkgFacts{Clause: map[string]string{
+			"TestVictim": "p", "TestFirst": "p", "TestSecond": "p",
+		}},
+	}
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		return gotest.Result(s, map[string]domain.Status{
+			"TestVictim": domain.StatusSkip, "TestFirst": domain.StatusPass, "TestSecond": domain.StatusPass,
+		}), nil
+	}}
+	w, err := (probe.Order{Seeds: []int64{1}}).Probe(t.Context(), tgt, fake)
+	if w != nil || !errors.Is(err, domain.ErrTestSkipped) {
+		t.Fatalf("witness=%+v err=%v; an all-skip order sweep is a skip", w, err)
+	}
+}
+
+// The baseline skip must not be generalised to the shuffle seeds: an order that
+// runs the test and passes means the class was measured and ruled out.
+func TestOrderBaselineSkipDoesNotCancelAShuffleRun(t *testing.T) {
+	tgt := probe.Target{
+		Test: domain.TestID{Package: "p", Name: "TestVictim"},
+		Dir:  t.TempDir(),
+		Facts: facts.PkgFacts{Clause: map[string]string{
+			"TestVictim": "p", "TestFirst": "p", "TestSecond": "p",
+		}},
+	}
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		status := domain.StatusPass
+		if s.ShuffleSeed == 0 {
+			status = domain.StatusSkip
+		}
+		return gotest.Result(s, map[string]domain.Status{
+			"TestVictim": status, "TestFirst": domain.StatusPass, "TestSecond": domain.StatusPass,
+		}), nil
+	}}
+	w, err := (probe.Order{Seeds: []int64{1}}).Probe(t.Context(), tgt, fake)
+	if w != nil || !errors.Is(err, domain.ErrNotReproduced) {
+		t.Fatalf("witness=%+v err=%v; a shuffled PASS means the test did run", w, err)
+	}
+	if errors.Is(err, domain.ErrTestSkipped) {
+		t.Fatal("the baseline SKIP was generalised over a measured PASS")
 	}
 }

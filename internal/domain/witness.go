@@ -111,7 +111,10 @@ func (w Witness) ValidateTestNames() error {
 	return nil
 }
 
-// Witness is the minimal witness found: the smallest set of preceding tests that makes the victim fail.
+// Witness is the smallest set of preceding tests this search found and then
+// observed making the victim fail. See search.Minimize for what that does and
+// does not guarantee: 1-minimal for a deterministic predicate, merely "the
+// smallest set observed to reproduce" for a probabilistic one.
 type Witness struct {
 	// Verification carries completed independent rounds when strict confirmation failed.
 	Verification *Observation `json:"verification,omitempty"`
@@ -155,7 +158,10 @@ func (w *Witness) FuncName() string {
 	return w.Func
 }
 
-// Minimal reports whether this is a verified minimal witness (at least one polluter and at least 2 runs).
+// Minimal reports the shape of the evidence — strictly confirmed, at least one
+// polluter, at least two runs — not a mathematical minimality proof. With a
+// probabilistic predicate a smaller set may still reproduce, so this describes
+// what was verified, not what cannot exist.
 func (w *Witness) Minimal() bool { return w.Verification == nil && len(w.Polluters) > 0 && w.Runs >= 2 }
 
 // SelectionRegex selects the recorded top-level tests in one test binary.

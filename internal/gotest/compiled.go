@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,11 +46,18 @@ type Compiled struct {
 	t2jPath   string
 	t2jDirect bool
 
-	// Effective GOFLAGS, resolved once. Test-runtime flags there (-skip, -run,
-	// ...) are forwarded by the go command to the test binary; a direct binary
-	// run would silently drop them, so such runs fall back to Exec instead.
-	goflagsOnce sync.Once
-	goflags     string
+	// Effective GOFLAGS, resolved once per process and ONLY on success.
+	// Test-runtime flags there (-skip, -run, ...) are forwarded by the go
+	// command to the test binary; a direct binary run would silently drop
+	// them, so such runs fall back to Exec instead.
+	//
+	// A failed or cancelled discovery is not cached: caching "" would claim
+	// "no runtime flags" for the rest of the process on the strength of an
+	// error, and caching it behind a sync.Once made the mistake permanent.
+	goflagsMu    sync.Mutex
+	goflagsValue string
+	goflagsKnown bool
+	goflagsWait  chan struct{}
 }
 
 var _ Runner = (*Compiled)(nil)
@@ -74,7 +82,11 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	// test binary. Replaying the binary without them runs a different test set
 	// (measured: GOFLAGS=-skip=TestX made the fast path report a flake the slow
 	// path cannot even run). Parity beats speed here.
-	if c.hasRuntimeTestFlags() {
+	slow, err := c.hasRuntimeTestFlags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if slow {
 		return c.Inner.Run(ctx, spec)
 	}
 
@@ -102,6 +114,13 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	if err != nil {
 		return nil, err
 	}
+
+	// Keep this cache entry leased from before the build through process cleanup.
+	lease, err := policy.LockFile(ctx, binLockPath(bin), true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = lease.Close() }()
 
 	// Build the test binary with `go test -c`. Use the inner's GoBin so a
 	// configured toolchain is honoured.
@@ -187,6 +206,11 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	runErr := run.Run()
 	elapsed := time.Since(start)
 
+	// The run owns its process group: the direct child's exit says nothing
+	// about what a test left running. Kill the group before returning, so a
+	// descendant cannot reach the next run. On a finished tree this is a no-op.
+	defer terminateRun(run)
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -203,7 +227,11 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 		exitCode = exitErr.ExitCode()
 	}
 
-	timedOut := runCtx.Err() == context.DeadlineExceeded
+	// testing's alarm panics before the outer context expires. Its stderr
+	// traceback distinguishes that interruption from a test's own failure.
+	timedOut := runCtx.Err() == context.DeadlineExceeded || exitCode == 2 &&
+		bytes.Contains(stderr.Bytes(), []byte("panic: test timed out after "+spec.Timeout.String()+"\n")) &&
+		bytes.Contains(stderr.Bytes(), []byte("\ntesting.(*M).startAlarm."))
 
 	// Get import path for test2json -p flag (memoized via inner).
 	ip, err := c.importPath(ctx, spec.Package)
@@ -231,16 +259,30 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	// commandContext returns a platform-specific type (the Windows variant
 	// carries a Job Object), so it is used inline rather than assigned to
 	// *exec.Cmd.
-	t2j := commandContext(ctx, t2jCmd, t2jArgs...)
-	t2j.Dir = spec.Package
-	t2j.Stdin = bytes.NewReader(stdout.Bytes())
 	var t2jOut bytes.Buffer
-	t2j.Stdout = &t2jOut
-	if err := t2j.Run(); err != nil {
+	// Keep test2json's own diagnostics, bounded. Without them the error said only
+	// "conversion failed", which sent one investigation to the wrong layer: the
+	// tool's stderr is what names the real cause.
+	t2jErr := &cappedBuffer{limit: 2048}
+	err = retryConverter(ctx, func() error {
+		t2j := commandContext(ctx, t2jCmd, t2jArgs...)
+		t2j.Dir = spec.Package
+		t2j.Stdin = bytes.NewReader(stdout.Bytes())
+		t2j.Stdout = &t2jOut
+		t2j.Stderr = t2jErr
+		return t2j.Run()
+	})
+	if err != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
 		}
-		return nil, domain.Wrap(domain.ErrIncomplete, "%s: test2json conversion failed; the run has no verdict", spec.Package)
+		detail := strings.TrimSpace(t2jErr.String())
+		if detail == "" {
+			detail = "no stderr"
+		}
+		return nil, domain.Wrap(domain.ErrIncomplete,
+			"%s: test2json conversion failed; the run has no verdict (%v): %s",
+			spec.Package, err, firstLines(detail, 3))
 	}
 	parsedOut := t2jOut.Bytes()
 
@@ -250,6 +292,9 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 			return nil, perr
 		}
 		return nil, domain.Wrap(domain.ErrInternal, "could not read test2json output (%s): %s", spec.Package, tail(stderr.String(), 2))
+	}
+	if timedOut {
+		return res, domain.Wrap(domain.ErrIncomplete, "%s: test timed out", spec.Package)
 	}
 
 	// test2json limitation: it does not emit a terminal event for a test the
@@ -287,7 +332,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	// would read as "scan cut short" (exit 7, package skipped) instead of
 	// "package failed" (exit 7, but with the verdict). Derive it the way cmd/go
 	// does, and only when the run was not actually cut short.
-	if res.State == domain.RunIncomplete && !timedOut && exitCode >= 0 {
+	if res.State == domain.RunIncomplete && exitCode >= 0 {
 		if exitCode == 0 {
 			res.State = domain.RunPassed
 		} else {
@@ -302,7 +347,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	}
 
 	// Build failure post-check (copied verbatim from Exec.Run).
-	if res.BuildFailed || !timedOut && len(res.Outcomes) == 0 && exitCode != 0 &&
+	if res.BuildFailed || len(res.Outcomes) == 0 && exitCode != 0 &&
 		(strings.Contains(res.BuildOutput, "[setup failed]") || strings.Contains(res.BuildOutput, "[build failed]")) {
 		res.BuildFailed = true
 		if strings.TrimSpace(res.BuildOutput) == "" {
@@ -320,10 +365,39 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	return res, nil
 }
 
+func retryConverter(ctx context.Context, run func() error) error {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := run()
+		var pathErr *os.PathError
+		if attempt == 3 || !errors.As(err, &pathErr) || pathErr.Op != "fork/exec" || !isTextBusy(err) {
+			return err
+		}
+		// shortcut: brief cache writes only, use a stable private copy if contention persists.
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // binPath returns a stable binary path in the user cache directory for the
 // given package and tags. Same (dir, tags) -> same path, so Go reuses the
 // link action. Different (dir, tags) -> different paths.
 func (c *Compiled) binPath(pkgDir string, tags []string) (string, error) {
+	h := fnv.New64a()
+	h.Write([]byte(filepath.Clean(pkgDir)))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.Join(tags, ",")))
+	name := fmt.Sprintf("%x.test", h.Sum64())
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
 	c.binDirOnce.Do(func() {
 		base, err := os.UserCacheDir()
 		if err != nil {
@@ -336,19 +410,99 @@ func (c *Compiled) binPath(pkgDir string, tags []string) (string, error) {
 			return
 		}
 		c.binDir = root
+		// Best-effort prune on first cache access (no active binary to protect yet).
+		pruneTestBinDir(root, filepath.Join(root, name))
 	})
 	if c.binDirErr != nil {
 		return "", c.binDirErr
 	}
-	h := fnv.New64a()
-	h.Write([]byte(filepath.Clean(pkgDir)))
-	h.Write([]byte{0})
-	h.Write([]byte(strings.Join(tags, ",")))
-	name := fmt.Sprintf("%x.test", h.Sum64())
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
 	return filepath.Join(c.binDir, name), nil
+}
+
+// maxTestBinaryCacheBytes bounds the compiled runner's binary cache.
+//
+// One entry per (package dir, tags) means every temporary checkout adds an
+// entry forever: measured 4.1 MB per checkout on this repository, 12.4 MB after
+// three — none of them ever removed. The cache earns its keep (a warm rebuild
+// reuses Go's link action), so the answer is a bound, not a removal.
+const maxTestBinaryCacheBytes = 256 << 20
+
+// Keep recent entries warm even when they are idle.
+const binCacheGrace = 15 * time.Minute
+
+// A bounded set of permanent lock files shares the binary cache namespace
+// across processes, including processes with different temporary directories.
+func binLockPath(bin string) string {
+	key, _, _ := strings.Cut(filepath.Base(bin), ".")
+	name := "0" + key
+	return filepath.Join(filepath.Dir(bin), ".lease-"+name[len(name)-2:])
+}
+
+// pruneTestBinDir keeps the cache under maxTestBinaryCacheBytes by deleting the
+// least recently written entries, oldest first. Best effort on purpose: a cache
+// that cannot be cleaned costs disk space, never a run. keep is the entry this
+// process is about to write; foreign files and non-regular entries are left
+// alone.
+func pruneTestBinDir(dir, keep string) {
+	// One snapshot at a time prevents concurrent pruners from over-evicting.
+	pruner, err := policy.LockFile(context.Background(), filepath.Join(dir, ".prune"), false)
+	if err != nil || pruner == nil {
+		return
+	}
+	defer func() { _ = pruner.Close() }()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type entry struct {
+		path string
+		size int64
+		info os.FileInfo
+	}
+	var files []entry
+	var total int64
+	for _, e := range entries {
+		name := e.Name()
+		if !e.Type().IsRegular() || (!strings.HasSuffix(name, ".test") && !strings.HasSuffix(name, ".test.exe")) {
+			continue
+		}
+		// Only the lower-case hexadecimal keys emitted by binPath are ours.
+		key := strings.TrimSuffix(strings.TrimSuffix(name, ".exe"), ".test")
+		hash, err := strconv.ParseUint(key, 16, 64)
+		if err != nil || strconv.FormatUint(hash, 16) != key {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		files = append(files, entry{fullPath, info.Size(), info})
+		total += info.Size()
+	}
+	if total <= maxTestBinaryCacheBytes {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].info.ModTime().Before(files[j].info.ModTime()) })
+	cutoff := time.Now().Add(-binCacheGrace)
+	for _, f := range files {
+		if total <= maxTestBinaryCacheBytes {
+			return
+		}
+		if f.path == keep || f.info.ModTime().After(cutoff) {
+			continue
+		}
+		lease, err := policy.LockFile(context.Background(), binLockPath(f.path), false)
+		if err != nil || lease == nil {
+			continue
+		}
+		current, err := os.Lstat(f.path)
+		if err == nil && os.SameFile(f.info, current) && current.Size() == f.size &&
+			current.ModTime().Equal(f.info.ModTime()) && os.Remove(f.path) == nil {
+			total -= f.size
+		}
+		_ = lease.Close()
+	}
 }
 
 // test2jsonPath resolves the test2json binary path once. `go tool -n test2json`
@@ -382,32 +536,131 @@ func (c *Compiled) test2jsonPath() (path string, direct bool) {
 	return c.t2jPath, c.t2jDirect
 }
 
-// runtimeTestFlags are GOFLAGS entries the compiled path cannot honour: the go
-// command normally forwards them to the test binary, and a direct binary run
-// would silently ignore them.
-var runtimeTestFlags = []string{"run", "skip", "short", "shuffle", "count", "timeout", "parallel", "cpu", "failfast", "v"}
-
 // hasRuntimeTestFlags reports whether the effective GOFLAGS carries a flag that
-// changes which tests run — the one class where parity outranks speed.
-func (c *Compiled) hasRuntimeTestFlags() bool {
-	c.goflagsOnce.Do(func() {
-		cmd := commandContext(context.Background(), c.Inner.goBin(), "env", "GOFLAGS")
-		if out, err := cmd.Output(); err == nil {
-			c.goflags = strings.TrimSpace(string(out))
+// the direct binary path cannot prove it preserves. Selection flags and -exec
+// are known counterexamples, while malformed and toolchain-specific flags can
+// also make `go test` fail differently from `go test -c`. Correctness wins over
+// the fast path: any non-empty GOFLAGS is delegated to the go command, which
+// parses, validates and applies the complete option set itself.
+//
+// A discovery failure is not an answer: it returns the context error when the
+// caller was cancelled, and asks for the slow path when the value simply could
+// not be read.
+func (c *Compiled) hasRuntimeTestFlags(ctx context.Context) (bool, error) {
+	flags, known, err := c.effectiveGOFLAGS(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !known {
+		// `go env` failed for its own reasons (not a cancellation): we cannot
+		// prove the direct binary run is equivalent, so do not take it.
+		return true, nil
+	}
+	tokens, err := splitGOFLAGS(flags)
+	if err != nil {
+		// An unterminated quote makes the go command itself reject the
+		// command; a direct binary run would instead ignore the flags. Be
+		// conservative: let the go command produce its own error.
+		return true, nil
+	}
+	return len(tokens) > 0, nil
+}
+
+// splitGOFLAGS parses $GOFLAGS the way the go command does
+// (cmd/internal/quoted.Split): fields split on space, tab, newline or CR, and a
+// field that STARTS with ' or " runs to the matching quote. There is no
+// unescaping inside quotes.
+//
+// strings.Fields was not that parser. `GOFLAGS='-exec=/shim'` — a form the go
+// command accepts — reached the check with the quotes still attached, so it did
+// not look like a flag, the fast path ran the binary directly, and the wrapper
+// (which sets an env var the test reads) was silently skipped: measured, that
+// produced a false confirmed env capsule where `go test` reports a failure.
+func splitGOFLAGS(s string) ([]string, error) {
+	isSpace := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+	var fields []string
+	for len(s) > 0 {
+		for len(s) > 0 && isSpace(s[0]) {
+			s = s[1:]
 		}
-	})
-	for _, tok := range strings.Fields(c.goflags) {
-		if !strings.HasPrefix(tok, "-") {
+		if len(s) == 0 {
+			break
+		}
+		if s[0] == '"' || s[0] == '\'' {
+			quote := s[0]
+			s = s[1:]
+			i := 0
+			for i < len(s) && s[i] != quote {
+				i++
+			}
+			if i >= len(s) {
+				return nil, fmt.Errorf("unterminated %c string", quote)
+			}
+			fields = append(fields, s[:i])
+			s = s[i+1:]
 			continue
 		}
-		name, _, _ := strings.Cut(strings.TrimLeft(tok, "-"), "=")
-		for _, f := range runtimeTestFlags {
-			if name == f {
-				return true
+		i := 0
+		for i < len(s) && !isSpace(s[i]) {
+			i++
+		}
+		fields = append(fields, s[:i])
+		s = s[i:]
+	}
+	return fields, nil
+}
+
+// effectiveGOFLAGS returns the value `go env` reports, memoized only after a
+// successful read. known=false means "could not read"; the caller must then
+// behave as if the value were unknown rather than empty.
+func (c *Compiled) effectiveGOFLAGS(ctx context.Context) (value string, known bool, err error) {
+	for {
+		c.goflagsMu.Lock()
+		if c.goflagsKnown {
+			value := c.goflagsValue
+			c.goflagsMu.Unlock()
+			return value, true, nil
+		}
+		if wait := c.goflagsWait; wait != nil {
+			c.goflagsMu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return "", false, ctx.Err()
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			c.goflagsMu.Unlock()
+			return "", false, err
+		}
+		wait := make(chan struct{})
+		c.goflagsWait = wait
+		c.goflagsMu.Unlock()
+
+		cmd := commandContext(ctx, c.Inner.goBin(), "env", "GOFLAGS")
+		out, runErr := cmd.Output()
+
+		c.goflagsMu.Lock()
+		if runErr == nil {
+			c.goflagsValue = strings.TrimSpace(string(out))
+			c.goflagsKnown = true
+		}
+		value, known = c.goflagsValue, c.goflagsKnown
+		c.goflagsWait = nil
+		close(wait)
+		c.goflagsMu.Unlock()
+
+		if runErr != nil {
+			if err := ctx.Err(); err != nil {
+				// Cancellation and deadline keep their identity and are never
+				// cached: the next caller may run with a live context.
+				return "", false, err
+			}
+			return "", false, nil
+		}
+		return value, known, nil
 	}
-	return false
 }
 
 // importPath resolves and memoizes the module import path for a directory,
@@ -432,4 +685,35 @@ func (c *Compiled) importPath(ctx context.Context, pkgDir string) (string, error
 	c.importPaths[pkgDir] = ip
 	c.importPathMu.Unlock()
 	return ip, nil
+}
+
+// cappedBuffer keeps the first limit bytes written to it and remembers that it
+// dropped the rest. It always reports a full write: a child that saw a short
+// write would fail for our reason, not its own.
+type cappedBuffer struct {
+	buf     bytes.Buffer
+	limit   int
+	dropped bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	room := c.limit - c.buf.Len()
+	if room <= 0 {
+		c.dropped = true
+		return len(p), nil
+	}
+	if len(p) > room {
+		c.buf.Write(p[:room])
+		c.dropped = true
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	if c.dropped {
+		return c.buf.String() + " [truncated]"
+	}
+	return c.buf.String()
 }

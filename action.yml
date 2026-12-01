@@ -165,34 +165,53 @@ runs:
         # budget for the same facts.
         [ "$FS_SARIF" = "true" ] && args+=(--sarif "$RUNNER_TEMP/go-flake-hunter.sarif")
 
-        go-flake-hunter "${args[@]}" | tee "$report"
-        status=${PIPESTATUS[0]}
-        tee_status=${PIPESTATUS[1]:-0}
+        pipeline_status=(0 0)
+        go-flake-hunter "${args[@]}" | tee "$report" || pipeline_status=("${PIPESTATUS[@]}")
         # A report the step could not write is not a successful run: the
         # published report path would point at a file that is empty or missing.
-        if [ "$tee_status" -ne 0 ]; then
+        if [ "${pipeline_status[1]}" -ne 0 ]; then
           echo "could not write the report to $report" >&2
           exit 10
         fi
 
         # Count confirmed capsules only. Suspected and partial findings remain
         # in the artifact but cannot inflate the confirmed flake output.
-        case "$FS_FORMAT" in
-          json) count=$(grep -c '"status": "confirmed"' "$report" || true) ;;
-          *)    count=$(grep -Ec '^(### flake:|flake found:)' "$report" || true) ;;
-        esac
-        echo "flakes=${count:-0}" >> "$GITHUB_OUTPUT"
-        echo "report=$report" >> "$GITHUB_OUTPUT"
+        # Read the store, not the rendered report: the report is text, markdown,
+        # JSON or SARIF depending on --format, and the text pattern matched
+        # nothing in a SARIF document, so a confirmed flake reported flakes=0.
+        # No arrays below: bash 3.2 treats an empty one as unset under `set -u`,
+        # and a clean scan has no capsules at all.
         shopt -s nullglob
-        capsules=("$store"/gfh_*.json)
-        if [ "${#capsules[@]}" -gt 0 ]; then
-          mkdir -p "$stage" && cp "${capsules[@]}" "$stage/" || exit 10
+        count=0
+        known=0
+        total=0
+        for f in "$store"/gfh_*.json; do
+          total=$((total + 1))
+          # Explain validates and re-encodes the whole capsule before we read
+          # its top-level status, without requiring another JSON runtime.
+          capsule=$(go-flake-hunter explain --format json "$f" 2>/dev/null) || continue
+          case "$(printf '%s\n' "$capsule" | sed -n 's/^  "status": "\([a-z]*\)".*/\1/p' | head -n 1)" in
+            confirmed)                       count=$((count + 1)); known=$((known + 1)) ;;
+            suspected|partial|probabilistic) known=$((known + 1)) ;;
+          esac
+        done
+        # A capsule this step cannot read must not pass as "no flakes" — but the
+        # report and the capsules the run did produce are facts either way, so
+        # they are published before the count can fail the step.
+        echo "report=$report" >> "$GITHUB_OUTPUT"
+        if [ "$total" -gt 0 ]; then
+          mkdir -p "$stage" && cp "$store"/gfh_*.json "$stage/" || exit 10
           echo "capsules=$stage" >> "$GITHUB_OUTPUT"
         fi
+        if [ "$known" -ne "$total" ]; then
+          echo "could not read the status of $((total - known)) capsule(s) in $store" >&2
+          exit 10
+        fi
+        echo "flakes=$count" >> "$GITHUB_OUTPUT"
 
         # Exit code contract: 0 clean, 1 flake (gate), 3 not found in repro,
         # 4 budget, 5 unsupported, 6 build. hunt returns 0 when clean.
-        exit "$status"
+        exit "${pipeline_status[0]}"
 
     - name: add report to job summary
       if: always()

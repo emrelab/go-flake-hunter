@@ -109,12 +109,19 @@ func TestFailuresReadsSuspectList(t *testing.T) {
 		`{"Action":"fail","Package":"example.com/a","Test":"TestBad"}`,     // duplicate → deduped
 		`{not json}`, // corrupt record skipped
 		`{"Action":"fail","Package":"example.com/b","Test":"TestOther"}`,
-		`{"Action":"fail","Package":"example.com/c"}`, // package-level fail: build, not a test
+		`{"Action":"fail","Package":"example.com/a"}`,
+		`{"Action":"fail","Package":"example.com/c"}`, // package-level fail without a named test
 	}, "\n")
 
 	got, err := Failures([]byte(log))
-	if err != nil {
-		t.Fatal(err)
+	// example.com/c failed at the package level with no failing named test
+	// (TestMain style). That is a verdict, not silence: P2-7. The suspects from
+	// the other packages are still returned — both facts travel together.
+	if !errors.Is(err, domain.ErrPackageFailed) {
+		t.Fatalf("err = %v, want ErrPackageFailed for example.com/c", err)
+	}
+	if !strings.Contains(err.Error(), "example.com/c") {
+		t.Errorf("the message must name the failing package: %v", err)
 	}
 	want := []domain.TestID{
 		{Package: "example.com/a", Name: "TestBad"},
@@ -155,9 +162,105 @@ func TestFailuresRejectsNonRecordsAndTruncatedStreams(t *testing.T) {
 		t.Errorf("truncated stream: err = %v, want ErrUsage", err)
 	}
 	// Control: the same run with a terminal event is a valid, failure-free log.
-	complete := truncated + "\n" + `{"Action":"pass","Package":"p","Test":"TestX"}`
+	complete := truncated + "\n" + `{"Action":"pass","Package":"p","Test":"TestX"}
+{"Action":"pass","Package":"p"}`
 	if ids, err := Failures([]byte(complete)); err != nil || len(ids) != 0 {
 		t.Errorf("complete log: ids=%v err=%v, want empty, nil", ids, err)
+	}
+	partial := complete + "\n" + `{"Action":"start","Package":"next`
+	if _, err := Failures([]byte(partial)); !errors.Is(err, domain.ErrUsage) ||
+		!strings.Contains(err.Error(), "partial JSON record") {
+		t.Errorf("partial final record: err=%v, want truncated log", err)
+	}
+}
+
+func TestFailuresMatchesTestAndPackageTerminals(t *testing.T) {
+	for _, tc := range []struct{ name, log, missing string }{
+		{"same name in another package", `{"Action":"start","Package":"a"}
+{"Action":"start","Package":"b"}
+{"Action":"run","Package":"a","Test":"TestX"}
+{"Action":"run","Package":"b","Test":"TestX"}
+{"Action":"pass","Package":"b","Test":"TestX"}
+{"Action":"pass","Package":"b"}
+{"Action":"fail","Package":"a"}`, "a.TestX"},
+		{"different subtest", `{"Action":"start","Package":"p"}
+{"Action":"run","Package":"p","Test":"TestX/first"}
+{"Action":"pass","Package":"p","Test":"TestX/second"}
+{"Action":"fail","Package":"p"}`, "p.TestX/first"},
+		{"terminal before start", `{"Action":"pass","Package":"p","Test":"TestX"}
+{"Action":"run","Package":"p","Test":"TestX"}`, "p.TestX"},
+		{"package never finished", `{"Action":"start","Package":"p"}
+{"Action":"run","Package":"p","Test":"TestX"}
+{"Action":"pass","Package":"p","Test":"TestX"}`, `package "p"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := Failures([]byte(tc.log))
+			if !errors.Is(err, domain.ErrUsage) || !strings.Contains(err.Error(), tc.missing) || len(ids) != 0 {
+				t.Fatalf("Failures = %v, %v; want truncated log naming %s", ids, err, tc.missing)
+			}
+		})
+	}
+}
+
+func TestFailuresSeparatesBuildFailureFromTests(t *testing.T) {
+	const tests = `{"Action":"start","Package":"testpkg"}
+{"Action":"run","Package":"testpkg","Test":"TestBad"}
+{"Action":"fail","Package":"testpkg","Test":"TestBad"}
+{"Action":"fail","Package":"testpkg"}`
+	for _, tc := range []struct{ name, log string }{
+		{"build event", `{"ImportPath":"broken [broken.test]","Action":"build-fail"}`},
+		{"test package failed build", `{"Action":"start","Package":"broken"}
+{"Action":"fail","Package":"broken","FailedBuild":"broken [broken.test]"}`},
+		{"legacy build summary", `{"Action":"start","Package":"broken"}
+{"Action":"output","Package":"broken","Output":"FAIL\tbroken [build failed]\n"}
+{"Action":"fail","Package":"broken"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := Failures([]byte(tc.log + "\n" + tests))
+			if !errors.Is(err, domain.ErrBuildFailed) || !strings.Contains(err.Error(), "broken") ||
+				len(ids) != 1 || ids[0] != (domain.TestID{Package: "testpkg", Name: "TestBad"}) {
+				t.Fatalf("Failures = %v, %v; want TestBad and build failure for broken", ids, err)
+			}
+		})
+	}
+}
+
+func TestFailuresAcceptsInterleavedTestsAndBenchmarks(t *testing.T) {
+	log := `{"Action":"start","Package":"a"}
+{"Action":"start","Package":"b"}
+{"Action":"run","Package":"a","Test":"TestX"}
+{"Action":"run","Package":"b","Test":"BenchmarkProbe"}
+{"Action":"pass","Package":"a","Test":"TestX"}
+{"Action":"run","Package":"a","Test":"TestX"}
+{"Action":"bench","Package":"b","Test":"BenchmarkProbe"}
+{"Action":"pass","Package":"b"}
+{"Action":"fail","Package":"a","Test":"TestX"}
+{"Action":"output","Package":"a","Output":"FAIL\ta [build failed]\n"}
+{"Action":"fail","Package":"a"}`
+	ids, err := Failures([]byte(log))
+	if err != nil || len(ids) != 1 || ids[0] != (domain.TestID{Package: "a", Name: "TestX"}) {
+		t.Fatalf("Failures = %v, %v; want a.TestX", ids, err)
+	}
+}
+
+func TestFailuresAcceptsBenchmarksFromGoTestJSON(t *testing.T) {
+	// Go can close successful benchmark runs with only the package terminal.
+	log := `{"Action":"start","Package":"benchpkg"}
+{"Action":"run","Package":"benchpkg","Test":"BenchmarkNested"}
+{"Action":"run","Package":"benchpkg","Test":"BenchmarkNested/inner"}
+{"Action":"output","Package":"benchpkg","Test":"BenchmarkNested/inner","Output":"BenchmarkNested/inner-10\t1\t41.00 ns/op\n"}
+{"Action":"run","Package":"benchpkg","Test":"BenchmarkBroken"}
+{"Action":"fail","Package":"benchpkg","Test":"BenchmarkBroken"}
+{"Action":"fail","Package":"benchpkg"}`
+	ids, err := Failures([]byte(log))
+	if err != nil || len(ids) != 1 || ids[0] != (domain.TestID{Package: "benchpkg", Name: "BenchmarkBroken"}) {
+		t.Fatalf("Failures = %v, %v; want the failed benchmark", ids, err)
+	}
+	unclosed := `{"Action":"fail","Package":"other"}
+` + strings.TrimSuffix(log, `{"Action":"fail","Package":"benchpkg"}`)
+	if _, err := Failures([]byte(unclosed)); !errors.Is(err, domain.ErrUsage) ||
+		!strings.Contains(err.Error(), "benchpkg") {
+		t.Errorf("interrupted benchmark log: err=%v, want missing package or benchmark terminal", err)
 	}
 }
 

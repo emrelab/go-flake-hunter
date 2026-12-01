@@ -66,7 +66,10 @@ func (p Env) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.Wi
 	if !baselineMeasured {
 		// Without a measured PASS or FAIL there is no "difference" to look for:
 		// a skipped baseline would make any variant look like a flake (or hide one).
-		return nil, domain.Wrap(domain.ErrNotReproduced, "%s skipped in the baseline run; no env comparison", tgt.Test.Name)
+		if skippedResult(baseline, tgt.Test.Name, 1) {
+			return nil, domain.Wrap(domain.ErrTestSkipped, "%s skipped in the baseline run; no env comparison", tgt.Test.Name)
+		}
+		return nil, domain.Wrap(domain.ErrNotReproduced, "%s has no measured outcome in the baseline run", tgt.Test.Name)
 	}
 	baselineFailed := baselineStatus == domain.StatusFail
 

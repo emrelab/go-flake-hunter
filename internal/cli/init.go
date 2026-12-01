@@ -17,11 +17,20 @@ import (
 // workflowPath is where the generated CI job lives.
 const workflowPath = ".github/workflows/go-flake-hunter.yml"
 
+// Ordinary hunt jobs can use the published CLI. A replay workflow builds the
+// consumer's pinned module instead, so it can use a reviewed local replacement
+// before the first release supporting completed rounds.
+const huntInstall = `GOBIN="$RUNNER_TEMP/go-flake-hunter-bin" go install github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter@v0.4.0`
+const replayInstall = `# Pin the completion-capable CLI in go.mod (a local replace is supported).
+          mkdir -p "$RUNNER_TEMP/go-flake-hunter-bin"
+          go build -mod=readonly -o "$RUNNER_TEMP/go-flake-hunter-bin/go-flake-hunter" github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter`
+
 // workflowTemplate is the job `init` writes.
 //
 // Deliberately narrow: it hints (`continue-on-error`) instead of gating, because
 // a newly adopted flake hunter that turns CI red on day one gets removed on day
 // two. `--fail-on-flake` is one line away in the file for teams that want a gate.
+// Both hunt and replay invoke the installed binary directly.
 const workflowTemplate = `# go-flake-hunter: flaky test hunting.
 #
 # Generated: go-flake-hunter init. Edit freely; this file is never
@@ -47,6 +56,10 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: install go-flake-hunter
+        run: |
+          ` + huntInstall + `
+
       # Note: soft mode on first adoption so CI is not broken. For a gate,
       # add --fail-on-flake and delete continue-on-error.
       - name: hunt flakes
@@ -54,16 +67,22 @@ jobs:
         continue-on-error: true
         run: |
           set -uo pipefail
-          go run github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter@v0.4.0 hunt ./... \
-            --capsule-dir "$RUNNER_TEMP/capsules" --format markdown --budget 200 --timeout 10m | tee go-flake-hunter-report.md
-          status=${PIPESTATUS[0]}
+          pipeline_status=(0 0)
+          "$RUNNER_TEMP/go-flake-hunter-bin/go-flake-hunter" hunt ./... \
+            --capsule-dir "$RUNNER_TEMP/capsules" --format markdown --budget 200 --timeout 10m | tee go-flake-hunter-report.md || pipeline_status=("${PIPESTATUS[@]}")
           shopt -s nullglob
           capsules=("$RUNNER_TEMP"/capsules/gfh_*.json)
           if [ "${#capsules[@]}" -gt 0 ]; then echo "capsules=true" >> "$GITHUB_OUTPUT"; fi
-          exit "$status"
+          # Tee failure is a separate error condition: the report file is unreadable.
+          if [ "${pipeline_status[1]}" -ne 0 ]; then
+            echo "could not write the report to go-flake-hunter-report.md" >&2
+            exit 10
+          fi
+          echo "report=true" >> "$GITHUB_OUTPUT"
+          exit "${pipeline_status[0]}"
 
       - name: attach report
-        if: always()
+        if: always() && steps.hunt.outputs.report == 'true'
         run: cat go-flake-hunter-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: store capsules
@@ -121,6 +140,7 @@ func initCmd(ctx context.Context, args []string, out IO) error {
 	}
 	workflow := workflowTemplate
 	if replayCapsule != "" {
+		workflow = strings.Replace(workflow, huntInstall, replayInstall, 1)
 		workflow = strings.Replace(workflow, "      - name: attach report", replayGate(replayCapsule)+"      - name: attach report", 1)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
@@ -131,8 +151,18 @@ func initCmd(ctx context.Context, args []string, out IO) error {
 	if err != nil {
 		return domain.Wrap(domain.ErrInternal, "could not write %s: %v", path, err)
 	}
+	created, statErr := f.Stat()
 	_, writeErr := io.WriteString(f, workflow)
 	if err := errors.Join(writeErr, f.Close()); err != nil {
+		// init never touches an existing file, so a half-written workflow
+		// would be permanent: every retry prints "already exists, untouched"
+		// and CI keeps parsing a truncated file. Delete what this call
+		// created, unless another writer replaced it in the meantime.
+		if statErr == nil {
+			if cur, lerr := os.Lstat(path); lerr == nil && os.SameFile(created, cur) {
+				_ = os.Remove(path)
+			}
+		}
 		return domain.Wrap(domain.ErrInternal, "could not write %s: %v", path, err)
 	}
 
@@ -148,20 +178,29 @@ func replayGate(path string) string {
 	return fmt.Sprintf(`      - name: guard recorded flake
         run: |
           set +e
-          GOBIN="$RUNNER_TEMP/go-flake-hunter-bin" go install github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter@v0.4.0 || {
-            status=$?
-            echo "Recorded flake status unknown (install failed)"
-            exit "$status"
-          }
           report=$("$RUNNER_TEMP/go-flake-hunter-bin/go-flake-hunter" replay %s -n 3)
           status=$?
           printf '%%s\n' "$report"
           if [ "$status" = 0 ] || [ "$status" = 3 ]; then
             observation=$(printf '%%s\n' "$report" | sed -n 's/^run *: \([0-9][0-9]*\/[0-9][0-9]*\) reproduced$/\1/p')
             case "$observation" in
-              0/3) echo "Recorded flake did not reproduce"; exit 0 ;;
+              0/3)
+                # Older replay builds can report 0/3 even when the victim skipped.
+                if [ "$status" = 3 ] &&
+                  printf '%%s\n' "$report" | grep -Eq '^rounds *: 3/3 completed$' &&
+                  printf '%%s\n' "$report" | grep -Eq '^result *: (never reproduced — the flake may already be fixed \(stale capsule\)|not reproduced — the pollution may already be fixed|the environment comparison did not change the test outcome)$'; then
+                  echo "Recorded flake did not reproduce"
+                  exit 0
+                fi ;;
               [123]/3) echo "Recorded flake reproduced"; exit 1 ;;
             esac
+          fi
+          if [ "$status" = 3 ] && ! printf '%%s\n' "$report" | grep -Eq '^rounds *:'; then
+            echo "Recorded flake status unknown: replay reported no completed-round count."
+            echo "Installed CLI: $("$RUNNER_TEMP/go-flake-hunter-bin/go-flake-hunter" version 2>/dev/null || echo unknown)"
+            echo "A zero-reproduction result needs 'rounds : N/N completed'; a CLI that predates"
+            echo "the replay completion protocol cannot tell a clean round from a skipped one."
+            echo "Pin a release that supports it (the next minor) before trusting this gate."
           fi
           echo "Recorded flake status unknown"
           [ "$status" = 0 ] && status=3

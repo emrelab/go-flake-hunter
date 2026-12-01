@@ -22,6 +22,10 @@ var (
 	ErrPackageFailed = errors.New("package failed")
 	ErrIncomplete    = errors.New("test run incomplete")
 	ErrBrokenTest    = errors.New("test fails in isolation")
+	// ErrTestSkipped the test did not run under the hunt's flags (t.Skip, an
+	// unmet runtime condition). No hypothesis can observe it: it is not a pass,
+	// not a failure, and not an incomplete scan.
+	ErrTestSkipped = errors.New("the test did not run under these flags")
 	// ErrUsage bad argument.
 	ErrUsage = errors.New("usage error")
 	// ErrFlakeFound the CI gate with --fail-on-flake.
@@ -54,7 +58,7 @@ func ExitCode(err error) int {
 		return ExitFlakeFound
 	case errors.Is(err, ErrUsage):
 		return ExitUsage
-	case errors.Is(err, ErrNotReproduced), errors.Is(err, ErrNotReproducible):
+	case errors.Is(err, ErrNotReproduced), errors.Is(err, ErrNotReproducible), errors.Is(err, ErrTestSkipped):
 		return ExitNotReproduced
 	case errors.Is(err, ErrBudgetExceeded):
 		return ExitBudget

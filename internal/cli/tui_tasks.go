@@ -40,16 +40,16 @@ type tuiRequest struct {
 	preview string
 }
 type tuiResult struct {
-	catalogLoaded                               bool
-	kind                                        string
-	code                                        int
-	goVersion                                   string
-	dirs                                        []string
-	findings                                    []tuiFinding
-	notice                                      string
-	preview                                     string
-	previewFinding                              tuiFinding
-	confirmed, suspected, partial, broken, runs int
+	catalogLoaded                                        bool
+	kind                                                 string
+	code                                                 int
+	goVersion                                            string
+	dirs                                                 []string
+	findings                                             []tuiFinding
+	notice                                               string
+	preview                                              string
+	previewFinding                                       tuiFinding
+	confirmed, suspected, partial, broken, skipped, runs int
 }
 
 type tuiTask struct {
@@ -290,12 +290,28 @@ func tuiRunTask(ctx context.Context, request tuiRequest, config tuiConfig, dirs 
 						result.partial++
 					}
 				}
+				incomplete, failed := 0, 0
 				for _, p := range report.Packages {
-					if p.Status == domain.RunBroken {
+					switch p.Status {
+					case domain.RunBroken:
 						result.broken++
+					case domain.RunSkipped:
+						result.skipped++
+					case domain.RunIncomplete:
+						incomplete++
+					case domain.RunPackageFailed:
+						failed++
 					}
 				}
-				result.notice = fmt.Sprintf("Scan: %d confirmed, %d suspected, %d partial, %d broken; %d runs (exit %d).", result.confirmed, result.suspected, result.partial, result.broken, result.runs, result.code)
+				// Two units live in this line: findings are capsules, broken and
+				// skipped are tests. Saying which is which keeps a skipped test
+				// from reading as a clean pass or as an unconfirmed finding.
+				issues := ""
+				if incomplete > 0 || failed > 0 {
+					issues = fmt.Sprintf("; %d incomplete runs, %d package failure(s)", incomplete, failed)
+				}
+				result.notice = fmt.Sprintf("Scan: %d confirmed, %d suspected, %d partial findings; %d broken, %d skipped tests%s; %d runs (exit %d).",
+					result.confirmed, result.suspected, result.partial, result.broken, result.skipped, issues, result.runs, result.code)
 				_, _ = fmt.Fprintln(task, result.notice)
 			} else {
 				if result.code == 0 {

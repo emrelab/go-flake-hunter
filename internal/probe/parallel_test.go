@@ -46,6 +46,30 @@ func TestParallelDefersToOrderWhenSerialFails(t *testing.T) {
 	}
 }
 
+func TestParallelRequiresBothControlRunsToPass(t *testing.T) {
+	for _, skipped := range []string{"isolated", "serial"} {
+		t.Run(skipped, func(t *testing.T) {
+			tgt := parallelTarget(t.TempDir())
+			fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+				if s.Parallel > 1 {
+					return gotest.Result(s, map[string]domain.Status{
+						"TestAlpha": domain.StatusFail, domain.WitnessSubtest(domain.WitnessFuncName, "TestAlpha"): domain.StatusFail,
+					}), nil
+				}
+				status := domain.StatusPass
+				if (s.RunRegex != "") == (skipped == "isolated") {
+					status = domain.StatusSkip
+				}
+				return gotest.Result(s, map[string]domain.Status{"TestAlpha": status}), nil
+			}}
+			w, err := (probe.Parallel{}).Probe(t.Context(), tgt, fake)
+			if w != nil || !errors.Is(err, domain.ErrTestSkipped) {
+				t.Fatalf("skipped %s control yielded witness=%+v err=%v; a control that did not run is a skip, not evidence", skipped, w, err)
+			}
+		})
+	}
+}
+
 // A package that fails only at width >= 2: the parallel class must be found and
 // the witness must carry enough width — a replay with 1 proves nothing.
 func TestParallelFindsConcurrencyFlake(t *testing.T) {

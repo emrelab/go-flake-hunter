@@ -155,3 +155,16 @@ func TestEnvWitnessFromAppOnlyKey(t *testing.T) {
 		t.Errorf("EnvDiff = %v, want [DEPLOY_TARGET]", w.EnvDiff)
 	}
 }
+
+// A skipped baseline cannot be compared; it is a SKIP of the env condition,
+// not "the environment does not explain it".
+func TestEnvBaselineSkipIsReportedAsSkip(t *testing.T) {
+	tgt := envTarget(t.TempDir())
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusSkip}), nil
+	}}
+	w, err := (probe.Env{}).Probe(t.Context(), tgt, fake)
+	if w != nil || !errors.Is(err, domain.ErrTestSkipped) {
+		t.Fatalf("witness=%+v err=%v; a skipped baseline is a skip", w, err)
+	}
+}

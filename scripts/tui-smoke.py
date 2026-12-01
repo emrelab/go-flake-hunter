@@ -28,6 +28,81 @@ import termios
 ANSI = re.compile(r"\x1b\[([0-9;?]*)([ -/]*)([@-~])")
 
 
+def group_members(pgid):
+    """Evidence only: the processes still in our process group.
+
+    A ps failure is reported as an error, never read as "no processes": the
+    liveness decision below uses the kernel, not this listing.
+    """
+    try:
+        done = subprocess.run(["ps", "-eo", "pid=,pgid=,command="], capture_output=True, text=True)
+    except OSError as err:
+        return None, f"ps unavailable: {err}"
+    if done.returncode != 0:
+        return None, f"ps exited {done.returncode}: {done.stderr.strip()}"
+    hits = []
+    for line in done.stdout.splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        pgid_field, _, command = rest.strip().partition(" ")
+        if pid.isdigit() and pgid_field.isdigit() and int(pgid_field) == pgid:
+            hits.append((int(pid), command[:120]))
+    return hits, None
+
+
+def group_alive(pgid):
+    """Is anything left in this process group?
+
+    The kernel answers, not a text match: the TUI is started with
+    start_new_session=True, so its pid is its group id and everything it spawns
+    inherits it. A command-line match is NOT evidence of ownership — an unrelated
+    process can contain the same words, and killing on that basis is how a smoke
+    test kills somebody else's work.
+    """
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def assert_no_leftover_processes(proc, timeout=20):
+    """Nothing we started may still be running.
+
+    Takes the Popen, not a bare id: our own child stays a group member as a zombie
+    until we reap it, so killing without wait() would report a leak that is already
+    dead. Only the group this test created is ever signalled; stragglers are
+    killed so a failure cannot wedge the rest of the suite, then reported with the
+    ps listing as evidence.
+    """
+    pgid = proc.pid
+    deadline = time.monotonic() + timeout
+    while group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if not group_alive(pgid):
+        return
+    members, ps_error = group_members(pgid)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return  # exited between the check and the kill
+    # A killed group is not gone until the kernel reparents and reaps it; and a
+    # zombie still counts as a member. Give the kill its own bounded window
+    # before claiming the stragglers survived it.
+    try:
+        proc.wait(timeout=5)  # reap our leader; a zombie still sits in the group
+    except subprocess.TimeoutExpired:
+        pass
+    killed_at = time.monotonic()
+    while group_alive(pgid) and time.monotonic() - killed_at < 5:
+        time.sleep(0.1)
+    # Cleanup is not absolution: the process outlived the window, so the run has
+    # a leak even though the suite can now continue.
+    detail = f"members={members}" if members is not None else ps_error
+    raise AssertionError(f"process group {pgid} outlived the run by {timeout}s: {detail}")
+
+
 class Terminal:
     def __init__(self, binary, cwd, args, no_color=False):
         self.master, self.slave = pty.openpty()
@@ -41,6 +116,13 @@ class Terminal:
         self.process = subprocess.Popen([str(binary), *args], cwd=cwd, env=env,
                                         stdin=self.slave, stdout=self.slave,
                                         stderr=self.slave, start_new_session=True)
+        # start_new_session makes the child a session and group leader, so its pid
+        # IS the group id and every descendant inherits it. This is the only
+        # handle we ever signal: ownership, not a command-line match. (A reaped
+        # group id could in principle be recycled; that needs the kernel to wrap
+        # its pid space inside the check window, and even then the group is not
+        # ours to kill — hence the check runs immediately after exit.)
+        self.pgid = self.process.pid
         self.capture = bytearray()
 
     def resize(self, width, height):
@@ -146,6 +228,40 @@ def render(frame, path):
     image.save(path)
 
 
+def cancellation_scenario(binary, root, scratch):
+    """Ctrl+C while a task is provably still running.
+
+    The old version waited for "order /", a phase that appears within
+    milliseconds of the start, and then hoped the scan had not finished yet. On
+    a fast runner it had: the TUI showed its (correct) result and the "Stopped"
+    screen never appeared (measured on a GitHub arm64 runner, stage 7).
+
+    This fixture's tests each take over a second, so waiting for a named test to
+    be executing IS the readiness signal. No sleep, and the assertion is still
+    exactly "Stopped. Any partial" — not "stopped or finished".
+    """
+    slow = Path(scratch)/"slow-service"
+    shutil.copytree(root/"testdata/fixtures/cancellation", slow)
+    terminal = Terminal(binary, slow, ["tui", "--budget", "20000"])
+    try:
+        terminal.expect("Workspace loaded")
+        terminal.send(b"n")
+        terminal.expect("TestSlow0")        # executing right now; ~1.2s left
+        terminal.send(b"\x03")              # so this cannot arrive after the end
+        terminal.expect("Stopped. Any partial")
+        capsules = [json.loads(p.read_text()) for p in (slow/".go-flake-hunter").glob("gfh_*.json")]
+        assert any(c["status"] == "partial" for c in capsules), "cancellation must keep the partial capsule"
+        assert not list(slow.glob("zz_goflakehunter_witness_*"))
+        # The TUI stays usable after a cancelled task.
+        terminal.send(b"f")
+        terminal.expect("Stored findings")
+        terminal.send(b"q")
+        terminal.finish()
+    finally:
+        terminal.close()
+    assert_no_leftover_processes(terminal.process)
+
+
 def run(binary, previews):
     root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="gfh-tui-") as scratch:
@@ -207,23 +323,12 @@ def run(binary, previews):
         finally:
             terminal.close()
 
+        cancellation_scenario(binary, root, scratch)
+
+        # A normal fixture again: the NO_COLOR check is about rendering, not
+        # about a running task.
         clean = Path(scratch)/"clean-service"
         shutil.copytree(root/"testdata/fixtures/clean", clean)
-        terminal = Terminal(binary, clean, ["tui", "--budget", "20000"])
-        try:
-            terminal.expect("Workspace loaded")
-            terminal.send(b"n")
-            terminal.expect("order /")
-            terminal.send(b"\x03")
-            terminal.expect("Stopped. Any partial")
-            capsules = [json.loads(p.read_text()) for p in (clean/".go-flake-hunter").glob("gfh_*.json")]
-            assert any(c["status"] == "partial" for c in capsules)
-            assert not list(clean.glob("zz_goflakehunter_witness_*"))
-            terminal.send(b"q")
-            terminal.finish()
-        finally:
-            terminal.close()
-
         terminal = Terminal(binary, clean, [], no_color=True)
         try:
             terminal.expect("Workspace loaded")
@@ -239,7 +344,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="./go-flake-hunter", type=Path)
     parser.add_argument("--preview-dir", type=Path)
+    parser.add_argument("--only", choices=["cancellation"],
+                        help="run one scenario (used for repeat runs)")
     args = parser.parse_args()
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True, exist_ok=True)
-    run(args.binary.resolve(), args.preview_dir)
+    if args.only == "cancellation":
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory(prefix="gfh-tui-cancel-") as scratch:
+            cancellation_scenario(args.binary.resolve(), root, scratch)
+        print("TUI cancellation: passed")
+    else:
+        run(args.binary.resolve(), args.preview_dir)

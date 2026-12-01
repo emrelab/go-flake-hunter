@@ -130,6 +130,11 @@ func (e *Exec) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunResult,
 	runErr := cmd.Run()
 	elapsed := time.Since(start)
 
+	// The run owns its process group: the direct child's exit says nothing
+	// about what a test left running. Kill the group before returning, so a
+	// descendant cannot reach the next run. On a finished tree this is a no-op.
+	defer terminateRun(cmd)
+
 	// If the user cancelled, there is no result: reading an interrupted run as
 	// "build failure" or "passed" would report a result that does not exist.
 	// (runCtx's own timeout never enters here; Go's -timeout fires first.)

@@ -165,6 +165,11 @@ func (c *windowsCommand) Run() error {
 	return c.Wait()
 }
 
+// terminateRun is a no-op here: Wait closes the job object, and
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE already terminated the tree (a descendant
+// cannot escape the job).
+func terminateRun(*windowsCommand) {}
+
 func (c *windowsCommand) Output() ([]byte, error) {
 	if c.Stdout != nil {
 		return nil, errors.New("exec: Stdout already set")

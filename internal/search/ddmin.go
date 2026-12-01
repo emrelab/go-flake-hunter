@@ -9,18 +9,32 @@ import (
 
 // Predicate answers "does this subset still reproduce the failure?".
 //
-// It is allowed to be expensive (it runs a build) and it is allowed to lie
-// occasionally — Minimize re-verifies, so a single wrong answer cannot become
-// a published witness.
+// It is allowed to be expensive (it runs a build) and it may answer from a
+// single observation, so its "no" can be wrong. Minimize re-verifies the set it
+// publishes and refuses one it cannot reproduce, but it cannot undo a reduction
+// it never took: a wrong "no" leaves a larger witness behind. A deterministic
+// predicate supports the 1-minimal claim; a probabilistic one does not — see
+// Minimize.
 type Predicate func(ctx context.Context, subset []domain.TestID) (bool, error)
 
-// Minimize returns a 1-minimal subset the predicate still accepts, and
-// confirms it by re-running the predicate verify times.
+// Minimize shrinks candidates to a small subset the predicate still accepts, and
+// confirms that subset by re-running the predicate verify times.
 //
-// "1-minimal" is the honest claim: dropping any single member breaks the
-// predicate. It is NOT a global minimum for a non-monotone predicate (ddmin
-// can stop at AB while a lone D would also reproduce); order-probe predicates
-// are non-monotone, so reports must not promise more than this.
+// What the result guarantees depends on the predicate:
+//
+//   - Deterministic: the result is 1-minimal — no single member can be dropped
+//     and still satisfy the predicate. The final granularity step tests every
+//     single-member removal before the loop stops, and a deterministic "no" is
+//     evidence. It is still NOT a global minimum: ddmin can stop at AB while a
+//     lone D would also reproduce, because order-probe predicates are
+//     non-monotone.
+//   - Probabilistic: minimality is NOT guaranteed. One observation's "no" does
+//     not show that a smaller set fails, so a drop rejected during the search may
+//     reproduce on the next run. What is published is the smallest subset this
+//     search happened to find and then observe reproducing verify times. The
+//     re-runs bound a different claim — "this set reproduces" — and prove
+//     nothing about "no smaller set does". Reports and the UI must say that
+//     rather than promise a minimal witness.
 //
 // verify < 1 is coerced to 1: publishing an unverified witness is the one
 // outcome worse than finding nothing.
