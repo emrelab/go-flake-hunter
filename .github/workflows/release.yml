@@ -112,7 +112,7 @@ jobs:
           fi
           "./$out" version | grep -qx "go-flake-hunter $VERSION"
 
-      - uses: anchore/sbom-action@v0.24.3
+      - uses: anchore/sbom-action@v0.24.4
         with:
           file: ${{ steps.binary.outputs.path }}
           output-file: ${{ steps.binary.outputs.path }}.spdx.json
