@@ -9,7 +9,7 @@
 
 > Reproduce the flake in 30 seconds instead of 30 minutes — and leave a permanent regression test in the repo.
 
-411 tests + 2 fuzz targets on macOS · CI on linux/macos/windows + a nightly sweep · zero dependencies ·
+414 tests + 3 fuzz targets on macOS · CI on linux/macos/windows + a nightly sweep · zero dependencies ·
 eight real upstream flake cases reduced to witnesses ([evidence](docs/real-world/README.md))
 
 Fixes found this way are merged upstream: [tailscale/tailscale#22408 and
@@ -139,8 +139,8 @@ func TestFlakeRegression_TestVictim(t *testing.T) {
 ```
 
 The test count depends on the platform because build tags select different files.
-412 tests + 2 fuzz targets run on Linux, including a Linux-only executable race test.
-402 tests + 2 fuzz targets are selected on Windows, including its console and
+415 tests + 3 fuzz targets run on Linux, including a Linux-only executable race test.
+405 tests + 3 fuzz targets are selected on Windows, including its console and
 SARIF sharing tests; Unix-only tests do not run there.
 
 The price of the build tag: `go test ./...` does not see it. In exchange the

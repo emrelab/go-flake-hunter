@@ -1,12 +1,23 @@
 package gotest
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
 )
+
+func parseEvents(data []byte, spec domain.RunSpec, exitCode int, elapsed time.Duration, timedOut bool) (*domain.RunResult, error) {
+	stream := newEventStream()
+	_, _ = stream.Write(data)
+	return stream.finish(spec, exitCode, elapsed, timedOut)
+}
 
 // A sample trimmed from a real `go test -json` stream: one test passes, one
 // fails, with subtest and package-level events in between.
@@ -274,5 +285,52 @@ func TestFailuresOversizedLineIsUsage(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "8 MiB") {
 		t.Errorf("the message should name the limit: %v", err)
+	}
+}
+
+func TestEventStreamSplitRecords(t *testing.T) {
+	data := []byte("noise\r\n" + strings.ReplaceAll(streamOnePassOneFail, "\n", "\r\n") +
+		"{\"Action\":50,\"Test\":\"Corrupt\"}\n{\"Action\":\"output\",\"Output\":\"κ\"}")
+	spec := domain.RunSpec{Package: "./x", Count: 1}
+	want, err := parseEvents(data, spec, 1, time.Second, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want.BuildOutput != "κ" || !want.Failed("TestFail") {
+		t.Fatalf("unexpected fixture result: %+v", want)
+	}
+	for size := 1; size <= len(data); size++ {
+		s := newEventStream()
+		for part := range slices.Chunk(data, size) {
+			if n, err := s.Write(part); n != len(part) || err != nil {
+				t.Fatalf("chunk size %d: Write returned %d, %v", size, n, err)
+			}
+		}
+		got, err := s.finish(spec, 1, time.Second, false)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("chunk size %d: got %+v, %v", size, got, err)
+		}
+	}
+}
+
+func TestEventStreamLineLimitMatchesScanner(t *testing.T) {
+	for _, size := range []int{maxEventLine - 1, maxEventLine, maxEventLine + 1} {
+		for _, delimiter := range []string{"", "\n", "\r\n"} {
+			data := append(bytes.Repeat([]byte{'x'}, size), delimiter...)
+			sc := bufio.NewScanner(bytes.NewReader(data))
+			sc.Buffer(nil, maxEventLine)
+			for sc.Scan() {
+			}
+			s := newEventStream()
+			for part := range slices.Chunk(data, 32*1024) {
+				if n, err := s.Write(part); n != len(part) || err != nil {
+					t.Fatalf("expected writer to drain stdout, got %d, %v", n, err)
+				}
+			}
+			_, err := s.finish(domain.RunSpec{}, 0, 0, false)
+			if !errors.Is(err, sc.Err()) {
+				t.Fatalf("size %d delimiter %q: got %v, want %v", size, delimiter, err, sc.Err())
+			}
+		}
 	}
 }

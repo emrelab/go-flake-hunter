@@ -1,6 +1,7 @@
 package gotest
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -12,8 +13,8 @@ import (
 // The contract lives in json.go and is deliberately forgiving: pre-stream noise
 // is skipped, a corrupt record is skipped ("a single corrupt record must not
 // sink the whole run"). Malformed input must therefore never panic. The only
-// legitimate error is the line scanner giving up on a record longer than the
-// 8 MiB buffer, and even then the fold must not half-succeed.
+// legitimate error is crossing the 8 MiB record limit, and even then the
+// fold must not half-succeed.
 func FuzzParseEvents(f *testing.F) {
 	seeds := []string{
 		streamOnePassOneFail,
@@ -43,9 +44,19 @@ func FuzzParseEvents(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		spec := domain.RunSpec{Package: "./fuzzpkg", Count: 1}
-		res, err := parseEvents(data, spec, 0, time.Second, false)
+		stream := newEventStream()
+		chunkSize := 1
+		if len(data) != 0 {
+			chunkSize += int(data[0])
+		}
+		for chunk := range slices.Chunk(data, chunkSize) {
+			if n, err := stream.Write(chunk); err != nil || n != len(chunk) {
+				t.Fatalf("incomplete stdout write: %d bytes, %v", n, err)
+			}
+		}
+		res, err := stream.finish(spec, 0, time.Second, false)
 		if err != nil {
-			// Scanner failure (overlong record) must arrive without a result.
+			// An overlong record must produce an error without a result.
 			if res != nil {
 				t.Fatalf("error %v returned together with a result", err)
 			}

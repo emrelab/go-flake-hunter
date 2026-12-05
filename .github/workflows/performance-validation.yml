@@ -1,0 +1,101 @@
+name: Native performance candidate validation
+
+on:
+  push:
+    branches: [ci/performance-validation]
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  native:
+    name: ${{ matrix.platform.target }} / Go ${{ matrix.go }}
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.26.11', '1.27.4']
+        platform:
+          - { target: linux/amd64, runner: ubuntu-24.04 }
+          - { target: linux/arm64, runner: ubuntu-24.04-arm }
+          - { target: darwin/amd64, runner: macos-15-intel }
+          - { target: darwin/arm64, runner: macos-15 }
+          - { target: windows/amd64, runner: windows-2025 }
+    runs-on: ${{ matrix.platform.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Verify native host and Go SDK
+        env:
+          EXPECTED_TARGET: ${{ matrix.platform.target }}
+          EXPECTED_GO: ${{ matrix.go }}
+        run: |
+          set -euo pipefail
+          go version
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "$EXPECTED_TARGET"
+          test "$(go env GOOS)/$(go env GOARCH)" = "$EXPECTED_TARGET"
+          test "$(go env GOVERSION)" = "go$EXPECTED_GO"
+          case "$EXPECTED_TARGET:$RUNNER_ARCH" in
+            */amd64:X64|*/arm64:ARM64) ;;
+            *) echo "Unexpected runner architecture: $RUNNER_ARCH"; exit 1 ;;
+          esac
+      - name: Build, vet and verify modules
+        run: |
+          set -euo pipefail
+          go mod verify
+          go vet ./...
+          go build ./...
+      - name: Native race suite
+        run: go test -race -count=1 -timeout 15m -v ./...
+      - name: Native PTY
+        if: runner.os != 'Windows'
+        run: make tui-smoke
+      - name: Action corruption and generated workflow
+        if: runner.os == 'Linux'
+        run: make smoke
+      - name: Replay across release and candidate
+        run: |
+          set -euo pipefail
+          baseline=31eb9474d0624369d394a0f625550e187f4dad71
+          git worktree add --detach "$RUNNER_TEMP/gfh-release" "$baseline"
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; else suffix=; fi
+          stage="$(pwd)/.gfh-replay-validation"
+          mkdir -p "$stage"
+          candidate="$stage/candidate$suffix"
+          release="$stage/release$suffix"
+          go build -trimpath -ldflags '-X main.version=v0.5.1' -o "$candidate" ./cmd/go-flake-hunter
+          (cd "$RUNNER_TEMP/gfh-release" && go build -trimpath -ldflags '-X main.version=v0.5.1' -o "$release" ./cmd/go-flake-hunter)
+          cd testdata/fixtures/order-basic
+          "$release" hunt . --seeds 2 --repeat 2 --format json --capsule-dir "$stage/release-caps" > "$stage/release.json"
+          "$candidate" hunt . --seeds 2 --repeat 2 --format json --capsule-dir "$stage/candidate-caps" > "$stage/candidate.json"
+          shopt -s nullglob
+          release_caps=("$stage"/release-caps/gfh_*.json)
+          candidate_caps=("$stage"/candidate-caps/gfh_*.json)
+          test "${#release_caps[@]}" = 1
+          test "${#candidate_caps[@]}" = 1
+          test "${release_caps[0]##*/}" = "${candidate_caps[0]##*/}"
+          "$candidate" replay "${release_caps[0]}" --pkg . -n 3 > "$stage/candidate-replay.txt"
+          "$release" replay "${candidate_caps[0]}" --pkg . -n 3 > "$stage/release-replay.txt"
+          for report in "$stage/"*-replay.txt; do
+            cat "$report"
+            grep -F '3/3 reproduced' "$report"
+            grep -F '3/3 completed' "$report"
+          done
+          "$release" compile "${candidate_caps[0]}" --pkg . --print > "$stage/release-witness.go.txt"
+          "$candidate" compile "${release_caps[0]}" --pkg . --print > "$stage/candidate-witness.go.txt"
+          cmp "$stage/release-witness.go.txt" "$stage/candidate-witness.go.txt"

@@ -22,106 +22,152 @@ type event struct {
 	Output  string  `json:"Output"`
 }
 
-// parseEvents folds the JSON stream into a RunResult.
-//
-// Two details that matter:
-//   - with -count=N a test emits run/pass|fail N times; the WORST status wins so
-//     a test that passes then fails is reported as failed (repeat probe depends
-//     on this).
-//   - Order keeps only top-level tests in "run" event order, because subtests
-//     interleave and would corrupt the sequence.
-func parseEvents(data []byte, spec domain.RunSpec, exitCode int, elapsed time.Duration, timedOut bool) (*domain.RunResult, error) {
-	res := &domain.RunResult{
-		Spec:     spec,
-		Outcomes: make(map[string]domain.Outcome),
-		Terminal: make(map[string]int),
-		ExitCode: exitCode,
-		Duration: elapsed,
-		TimedOut: timedOut,
+const maxEventLine = 8 * 1024 * 1024
+
+// eventStream folds stdout as os/exec drains it. Only the line split across
+// writes needs buffering. finish runs after the command's output copy ends.
+// Repeat runs keep the worst status. Order contains only the first run of each
+// top-level test, since repeated runs and interleaved subtests do not define it.
+type eventStream struct {
+	line          []byte
+	lineTooLong   bool
+	event         event
+	result        *domain.RunResult
+	outputs       map[string]*strings.Builder
+	pkgOutput     map[string]*strings.Builder
+	started       map[string]int
+	packageAction string
+}
+
+func newEventStream() *eventStream {
+	return &eventStream{
+		result: &domain.RunResult{
+			Outcomes: make(map[string]domain.Outcome),
+			Terminal: make(map[string]int),
+		},
+		outputs:   make(map[string]*strings.Builder),
+		pkgOutput: make(map[string]*strings.Builder),
+		started:   make(map[string]int),
 	}
-	outputs := make(map[string]*strings.Builder)
-	pkgOutput := make(map[string]*strings.Builder)
+}
 
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024) // test output lines can be long
+func (s *eventStream) Write(data []byte) (int, error) {
+	size := len(data)
+	for len(data) > 0 && !s.lineTooLong {
+		end := bytes.IndexByte(data, '\n')
+		if end < 0 {
+			end = len(data)
+		}
+		// Match Scanner's former ceiling, which includes the line delimiter.
+		if end >= maxEventLine-len(s.line) {
+			s.lineTooLong = true
+			s.line = nil
+			break
+		}
+		if end == len(data) {
+			s.line = append(s.line, data...)
+			break
+		}
+		if len(s.line) != 0 {
+			s.line = append(s.line, data[:end]...)
+			s.foldLine(s.line)
+			s.line = s.line[:0]
+		} else {
+			s.foldLine(data[:end])
+		}
+		data = data[end+1:]
+	}
+	// Drain stdout after a malformed long line so the child still runs to
+	// completion and its process status takes precedence over parser errors.
+	return size, nil
+}
 
-	seen := make(map[string]bool)
-	started := make(map[string]int)
-	var packageAction string
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue // `go test` may print non-JSON noise before the stream
-		}
-		var ev event
-		if err := json.Unmarshal(line, &ev); err != nil {
-			continue // a single corrupt record must not sink the whole run
-		}
-		if ev.Test == "" {
-			switch ev.Action {
-			case "pass", "fail", "skip":
-				packageAction = ev.Action
-			case "build-fail":
-				res.BuildFailed = true
-			}
-			// Package-level events. Build errors arrive here
-			// (Action:"output", Test:"") and are kept for BuildOutput.
-			if ev.Action == "output" && ev.Output != "" {
-				b := pkgOutput[ev.Package]
-				if b == nil {
-					b = &strings.Builder{}
-					pkgOutput[ev.Package] = b
-				}
-				b.WriteString(ev.Output)
-			}
-			continue
-		}
-
+func (s *eventStream) foldLine(line []byte) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 || line[0] != '{' {
+		return // `go test` may print non-JSON noise before the stream
+	}
+	ev := &s.event
+	*ev = event{}
+	if err := json.Unmarshal(line, ev); err != nil {
+		return // a single corrupt record must not sink the whole run
+	}
+	if ev.Test == "" {
 		switch ev.Action {
-		case "run":
-			started[ev.Test]++
-			if !strings.Contains(ev.Test, "/") && !seen[ev.Test] {
-				seen[ev.Test] = true
-				res.Order = append(res.Order, ev.Test)
-			}
-		case "output":
-			if outputs[ev.Test] == nil {
-				outputs[ev.Test] = &strings.Builder{}
-			}
-			outputs[ev.Test].WriteString(ev.Output)
 		case "pass", "fail", "skip":
-			res.Terminal[ev.Test]++
-			st := statusOf(ev.Action)
-			prev, ok := res.Outcomes[ev.Test]
-			o := domain.Outcome{
-				Status:  worst(prev.Status, st, ok),
-				Elapsed: time.Duration(ev.Elapsed * float64(time.Second)),
-			}
-			res.Outcomes[ev.Test] = o
+			s.packageAction = ev.Action
+		case "build-fail":
+			s.result.BuildFailed = true
 		}
+		// Package-level events. Build errors arrive here
+		// (Action:"output", Test:"") and are kept for BuildOutput.
+		if ev.Action == "output" && ev.Output != "" {
+			b := s.pkgOutput[ev.Package]
+			if b == nil {
+				b = &strings.Builder{}
+				s.pkgOutput[ev.Package] = b
+			}
+			b.WriteString(ev.Output)
+		}
+		return
 	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("json stream: %w", err)
+
+	switch ev.Action {
+	case "run":
+		s.started[ev.Test]++
+		if s.started[ev.Test] == 1 && !strings.Contains(ev.Test, "/") {
+			s.result.Order = append(s.result.Order, ev.Test)
+		}
+	case "output":
+		b := s.outputs[ev.Test]
+		if b == nil {
+			b = &strings.Builder{}
+			s.outputs[ev.Test] = b
+		}
+		b.WriteString(ev.Output)
+	case "pass", "fail", "skip":
+		s.result.Terminal[ev.Test]++
+		st := statusOf(ev.Action)
+		prev, ok := s.result.Outcomes[ev.Test]
+		o := domain.Outcome{
+			Status:  worst(prev.Status, st, ok),
+			Elapsed: time.Duration(ev.Elapsed * float64(time.Second)),
+		}
+		s.result.Outcomes[ev.Test] = o
 	}
+}
+
+func (s *eventStream) finish(spec domain.RunSpec, exitCode int, elapsed time.Duration, timedOut bool) (*domain.RunResult, error) {
+	if s.lineTooLong {
+		return nil, fmt.Errorf("json stream: %w", bufio.ErrTooLong)
+	}
+	if len(s.line) != 0 {
+		s.foldLine(s.line)
+	}
+	res := s.result
+	res.Spec = spec
+	res.ExitCode = exitCode
+	res.Duration = elapsed
+	res.TimedOut = timedOut
 	// Normalize once, after the stream: doing it per terminal event re-scanned
 	// the whole accumulated output each round (quadratic on -count=N).
 	for name, o := range res.Outcomes {
-		if b := outputs[name]; b != nil {
+		if b := s.outputs[name]; b != nil {
 			o.Output = Normalize(b.String())
 			res.Outcomes[name] = o
 		}
 	}
 
 	// Build/setup output: merge into the BuildOutput field.
-	for _, b := range pkgOutput {
+	for _, b := range s.pkgOutput {
 		res.BuildOutput += b.String()
 	}
 	res.BuildOutput = Normalize(res.BuildOutput)
 
 	switch {
-	case timedOut || packageAction == "" || exitCode < 0:
+	case timedOut || s.packageAction == "" || exitCode < 0:
 		res.State = domain.RunIncomplete
-	case packageAction == "fail" && exitCode != 0:
+	case s.packageAction == "fail" && exitCode != 0:
 		res.State = domain.RunPackageFailed
 		for _, outcome := range res.Outcomes {
 			if outcome.Status == domain.StatusFail {
@@ -129,12 +175,12 @@ func parseEvents(data []byte, spec domain.RunSpec, exitCode int, elapsed time.Du
 				break
 			}
 		}
-	case (packageAction == "pass" || packageAction == "skip") && exitCode == 0:
+	case (s.packageAction == "pass" || s.packageAction == "skip") && exitCode == 0:
 		res.State = domain.RunPassed
 	default:
 		res.State = domain.RunIncomplete
 	}
-	for name, runs := range started {
+	for name, runs := range s.started {
 		if res.Terminal[name] < runs {
 			res.State = domain.RunIncomplete
 			break
@@ -142,7 +188,7 @@ func parseEvents(data []byte, spec domain.RunSpec, exitCode int, elapsed time.Du
 	}
 
 	// Attach output to outcomes that never got a terminal event (timeout case).
-	for name, b := range outputs {
+	for name, b := range s.outputs {
 		if _, ok := res.Outcomes[name]; ok {
 			continue
 		}

@@ -259,7 +259,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	// commandContext returns a platform-specific type (the Windows variant
 	// carries a Job Object), so it is used inline rather than assigned to
 	// *exec.Cmd.
-	var t2jOut bytes.Buffer
+	stream := new(eventCapture)
 	// Keep test2json's own diagnostics, bounded. Without them the error said only
 	// "conversion failed", which sent one investigation to the wrong layer: the
 	// tool's stderr is what names the real cause.
@@ -268,7 +268,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 		t2j := commandContext(ctx, t2jCmd, t2jArgs...)
 		t2j.Dir = spec.Package
 		t2j.Stdin = bytes.NewReader(stdout.Bytes())
-		t2j.Stdout = &t2jOut
+		t2j.Stdout = stream
 		t2j.Stderr = t2jErr
 		return t2j.Run()
 	})
@@ -284,9 +284,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 			"%s: test2json conversion failed; the run has no verdict (%v): %s",
 			spec.Package, err, firstLines(detail, 3))
 	}
-	parsedOut := t2jOut.Bytes()
-
-	res, perr := parseEvents(parsedOut, spec, exitCode, elapsed, timedOut)
+	res, perr := stream.finish(spec, exitCode, elapsed, timedOut)
 	if perr != nil {
 		if errors.Is(perr, domain.ErrUsage) {
 			return nil, perr
