@@ -1,0 +1,79 @@
+name: v052-tui-lease-repro
+on:
+  push:
+    branches: [ci/v052-tui-lease-repro]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Compare TUI scan under a held parent lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOCACHE="$(go env GOCACHE)"
+          mkdir -p "$RUNNER_TEMP/evidence"
+          git worktree add --detach "$RUNNER_TEMP/old" 84131ca9dc0e36072b221d3743fdd6a598c8f2bc
+          (cd "$RUNNER_TEMP/old"; go test -c -o "$RUNNER_TEMP/cli-old" ./internal/cli)
+          go test -c -o "$RUNNER_TEMP/cli-fixed" ./internal/cli
+          python3 - <<'PY'
+          import fcntl, os, signal, subprocess, time
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          wd=Path.cwd()/'internal/cli'
+          cache=root/'outer-cache'/'go-flake-hunter'/'testbin'
+          cache.mkdir(parents=True)
+          locks=[]
+          for i in range(256):
+              fd=(cache/f'.lease-{i:02x}').open('w')
+              fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              locks.append(fd)
+          for label in ('old','fixed'):
+              for name in ('TestTUISummaryReportsAFullySkippedPackage','TestTUISummaryCountsSkippedTests'):
+                  prefix=root/'evidence'/f'{label}-{name}'
+                  with prefix.with_suffix('.log').open('w') as output:
+                      child=subprocess.Popen([str(root/f'cli-{label}'),'-test.short','-test.v','-test.timeout=90s','-test.count=1',f'-test.run=^{name}$'], cwd=wd, env=dict(os.environ,XDG_CACHE_HOME=str(cache.parent.parent)),stdout=output,stderr=subprocess.STDOUT)
+                      try:
+                          if label=='old':
+                              until=time.monotonic()+30
+                              collision=None
+                              while time.monotonic()<until and child.poll() is None:
+                                  for fd in Path(f'/proc/{child.pid}/fd').glob('*'):
+                                      try:
+                                          path=fd.readlink()
+                                      except OSError:
+                                          continue
+                                      if path.parent==cache and path.name.startswith('.lease-'):
+                                          collision=(child.pid,path)
+                                          break
+                                  if collision: break
+                                  time.sleep(.02)
+                              assert collision,(name,child.poll())
+                              prefix.with_suffix('.collision').write_text(f'pid={collision[0]} shared lease={collision[1]}\n')
+                              child.send_signal(signal.SIGQUIT)
+                              assert child.wait(timeout=15)!=0,name
+                          else:
+                              assert child.wait(timeout=60)==0,name
+                      finally:
+                          if child.poll() is None:
+                              child.kill()
+                              child.wait()
+                  if label=='old':
+                      log=prefix.with_suffix('.log').read_text()
+                      assert 'policy.LockFile' in log and 'cli.runTUIScan' in log,name
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tui-lease-evidence
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
