@@ -1,0 +1,37 @@
+name: Controlled nested cache-lease comparison
+on:
+  push:
+    branches: [ci/v052-nested-lease-control]
+permissions:
+  contents: read
+jobs:
+  control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Compare actual nested fixture tests on one runner
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/lease-control"
+          mkdir -p "$stage/evidence"
+          git worktree add --detach "$stage/baseline" 31eb9474d0624369d394a0f625550e187f4dad71
+          git worktree add --detach "$stage/candidate" 065623c919e6b2832790b0abb33d0450bcdf4627
+          export GOCACHE="$stage/go-build"
+          for origin in baseline candidate; do
+            (cd "$stage/$origin" && go test -c -o "$stage/gotest-$origin" ./internal/gotest)
+          done
+          python3 .github/self-hunt-diagnosis/control.py "$stage"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: nested-lease-control
+          path: ${{ runner.temp }}/lease-control/evidence
