@@ -1,0 +1,27 @@
+name: Self-hunt timeout reproduction
+on:
+  push:
+    branches: [ci/v052-self-hunt-diagnosis]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Paired scans on the same runner and source tree
+        run: bash .github/self-hunt-diagnosis/pair.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: self-hunt-diagnosis
+          path: ${{ runner.temp }}/gfh-diag/evidence
