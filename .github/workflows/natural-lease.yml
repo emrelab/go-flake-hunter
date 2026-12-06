@@ -1,0 +1,30 @@
+name: Natural nested lease-bucket collision
+on:
+  push:
+    branches: [ci/v052-natural-lease]
+permissions:
+  contents: read
+jobs:
+  collision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Observe an unchanged test opening the simulated self-hunt lease
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/natural-lease"
+          mkdir -p "$stage"
+          go test -c -o "$stage/gotest" ./internal/gotest
+          python3 .github/self-hunt-diagnosis/natural.py "$stage"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: natural-lease
+          path: ${{ runner.temp }}/natural-lease/evidence
