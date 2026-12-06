@@ -8,7 +8,7 @@ import tempfile
 
 root = Path(sys.argv[1])
 for name in ('TestCompiledIgnoresResultShapedTestOutput', 'TestCompiledSynthesizesFailureForOsExit'):
-    for rev in ('baseline', 'candidate'):
+    for rev in ('candidate',):
         for held in (False, True):
             with tempfile.TemporaryDirectory(dir=root) as directory, ExitStack() as handles:
                 cache=Path(directory)/'go-flake-hunter'/'testbin'
@@ -26,7 +26,4 @@ for name in ('TestCompiledIgnoresResultShapedTestOutput', 'TestCompiledSynthesiz
                     result=subprocess.run(cmd,cwd=root/rev/'internal/gotest',env=env,stdout=out,stderr=subprocess.STDOUT,timeout=20)
                 text=log.read_text(errors='replace')
                 print(name,rev,'held='+str(held),'exit='+str(result.returncode),flush=True)
-                if held:
-                    assert result.returncode==2 and 'panic: test timed out' in text and 'policy.LockFile' in text, text
-                else:
-                    assert result.returncode==0 and text.count('--- PASS: '+name)==3, text
+                assert result.returncode==0 and text.count('--- PASS: '+name)==3, text

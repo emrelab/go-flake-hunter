@@ -1,0 +1,40 @@
+diff --git a/internal/gotest/compiled_test.go b/internal/gotest/compiled_test.go
+index b7ac891..b6af34b 100644
+--- a/internal/gotest/compiled_test.go
++++ b/internal/gotest/compiled_test.go
+@@ -525,6 +525,17 @@ exec %s "$@"
+ 	}
+ }
+ 
++// compiledFixture gives a nested fixture its own binary and lease directory.
++// A compiled self-hunt holds its package's lease while these tests run, and
++// two different binaries can hash to that same lease bucket. The Go build
++// cache is still shared so nested compilation can reuse build artifacts.
++func compiledFixture(t *testing.T) *Compiled {
++	t.Helper()
++	c := &Compiled{Inner: &Exec{}}
++	c.binDirOnce.Do(func() { c.binDir = t.TempDir() })
++	return c
++}
++
+ // A passing test that PRINTS a result-shaped line must stay a pass. Plain
+ // -test.v let the framework's converter turn the line into a fail event, and
+ // the fast path (the default) then reported the test as broken.
+@@ -543,7 +554,7 @@ func TestPass(t *testing.T) {
+ }
+ `)
+ 	spec := domain.RunSpec{Package: dir, RunRegex: "^TestPass$", Count: 1}
+-	for name, r := range map[string]Runner{"exec": &Exec{}, "compiled": &Compiled{Inner: &Exec{}}} {
++	for name, r := range map[string]Runner{"exec": &Exec{}, "compiled": compiledFixture(t)} {
+ 		res, err := r.Run(context.Background(), spec)
+ 		if err != nil {
+ 			t.Fatalf("%s: %v", name, err)
+@@ -590,7 +601,7 @@ import (
+ 
+ func TestExitZero(t *testing.T) { os.Exit(0) }
+ `)
+-	res, err := (&Compiled{Inner: &Exec{}}).Run(context.Background(), domain.RunSpec{Package: dir, RunRegex: "^TestExitZero$", Count: 1})
++	res, err := compiledFixture(t).Run(context.Background(), domain.RunSpec{Package: dir, RunRegex: "^TestExitZero$", Count: 1})
+ 	if err != nil {
+ 		t.Fatalf("Run: %v", err)
+ 	}
