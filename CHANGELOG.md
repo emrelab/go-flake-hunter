@@ -8,6 +8,15 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A probe whose own run does not finish no longer kills the scan**: a
+  whole-package control run (order/parallel probes) can outlive `--run-timeout`
+  on a large package while the victim test itself is fine. That `incomplete`
+  was treated as fatal, so the scan stopped after two runs and reported only
+  `test run incomplete`. The registry now records the stalled probe as
+  undecided, lets the remaining hypotheses speak, and still ends incomplete
+  (exit 7) when none explains the test — never clean. The message names the
+  probe and the run that stalled (selection, parallelism, count, timeout).
+  Cancellation, budget and build failures still stop the scan at once.
 - **A committed capsule's reproduce command carries only paths a reader can
   use**: `hunt` rendered `repro.command` with absolute paths while
   `target.relDir` and `target.polluterRelDir` were already relative, so a
