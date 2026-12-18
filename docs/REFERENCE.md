@@ -194,7 +194,7 @@ CI scripts bind to these; no path fails silently with 0.
 | `4` | budget exceeded (partial capsule written) |
 | `5` | unsupported witness form or compile of a non-confirmed/cross-clause/cross-binary capsule |
 | `6` | package does not build |
-| `7` | a package failed independently of its tests or its run did not complete; the scan still covers the other packages and names this one as skipped |
+| `7` | a package failed independently of its tests or its run did not complete; the scan still covers the other packages and names this one as skipped. A probe whose own control run stalls is recorded as undecided and the remaining hypotheses still run; if none explains the test the result is still incomplete, never clean, and the message names the probe and the run |
 | `10` | internal error (detail with `--debug`) |
 | `130` | cancelled (SIGINT) |
 
