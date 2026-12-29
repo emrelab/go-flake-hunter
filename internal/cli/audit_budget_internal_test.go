@@ -272,3 +272,19 @@ func TestB(t *testing.T) { t.Parallel() }
 		})
 	}
 }
+
+func TestHuntFlagHelpHasNoBogusBoolPlaceholder(t *testing.T) {
+	fs := flag.NewFlagSet("hunt", flag.ContinueOnError)
+	var o huntOptions
+	o.addFlags(fs)
+	type boolFlag interface {
+		IsBoolFlag() bool
+	}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			if name, _ := flag.UnquoteUsage(f); name != "" {
+				t.Errorf("boolean flag --%s has bogus placeholder %q in usage %q", f.Name, name, f.Usage)
+			}
+		}
+	})
+}

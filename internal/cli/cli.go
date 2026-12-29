@@ -206,7 +206,7 @@ func usage(w io.Writer, cmds []Command) {
 	for _, c := range cmds {
 		_, _ = fmt.Fprintf(w, "  %-10s %s\n", c.Name, c.Summary)
 	}
-	_, _ = fmt.Fprint(w, "\nHelp:\n  go-flake-hunter help <command>   Usage, examples and options\n  go-flake-hunter version          Show the installed version\n  --debug                         Include internal error details\n\nDocs: https://github.com/emrelab/go-flake-hunter#readme\n")
+	_, _ = fmt.Fprint(w, "\nHelp:\n  go-flake-hunter help <command>   Usage, examples and options\n  go-flake-hunter version          Show the installed version\n  --debug                          Include internal error details\n\nDocs: https://github.com/emrelab/go-flake-hunter#readme\n")
 }
 
 // commands lists the CLI in workflow order.

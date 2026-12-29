@@ -92,3 +92,20 @@ func TestMarkdownShowsPartialNote(t *testing.T) {
 		t.Errorf("status missing from title:\n%s", s)
 	}
 }
+
+func TestMarkdownQualifiesCrossBinaryPolluter(t *testing.T) {
+	c := capsule()
+	c.Witness.CrossBinary = true
+	c.Witness.Polluters = []domain.TestID{{Package: "example.com/other", Name: "TestPolluter"}}
+	var b bytes.Buffer
+	if err := report.Markdown(&b, c); err != nil {
+		t.Fatal(err)
+	}
+	s := b.String()
+	if !strings.Contains(s, "| polluter | example.com/other.TestPolluter |") {
+		t.Errorf("cross-binary polluter missing package prefix in markdown:\n%s", s)
+	}
+	if !strings.Contains(s, "| witness | cross-binary |") {
+		t.Errorf("cross-binary witness row missing in markdown:\n%s", s)
+	}
+}

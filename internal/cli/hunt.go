@@ -79,7 +79,7 @@ func (o *huntOptions) addFlags(fs *flag.FlagSet) {
 	// fast runs the built test binary directly instead of one `go test` per run.
 	// Default true; --fast=false for toolchain-identical execution. Witness
 	// installs and -race always go through Exec regardless of this flag.
-	fs.BoolVar(&o.fast, "fast", true, "run the built test binary directly instead of one `go test` per run (faster; --fast=false for toolchain-identical execution)")
+	fs.BoolVar(&o.fast, "fast", true, "run the built test binary directly instead of one go test per run (faster; --fast=false for toolchain-identical execution)")
 	fs.StringVar(&o.polluterPkg, "polluter-pkg", "",
 		"suspect polluter package (dir or import path): enables cross-binary order reproduction (#6)")
 }

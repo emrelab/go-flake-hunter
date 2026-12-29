@@ -45,8 +45,14 @@ func Markdown(w io.Writer, c domain.Capsule) error {
 		names := make([]string, len(v.Polluters))
 		for i, p := range v.Polluters {
 			names[i] = p.Name
+			if v.CrossBinary && p.Package != "" && p.Package != v.Victim.Package {
+				names[i] = p.Package + "." + p.Name
+			}
 		}
 		row("polluter", strings.Join(names, ", "))
+	}
+	if v.CrossBinary {
+		row("witness", "cross-binary")
 	}
 	if len(v.EnvDiff) > 0 {
 		row("environment key", strings.Join(v.EnvDiff, ", "))
