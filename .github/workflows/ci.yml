@@ -257,8 +257,10 @@ jobs:
           # failing line kills the script BEFORE rc can be read. The guard
           # below was dead code until that was noticed (self-hunt @ d92e895).
           rc=0
-          # The expanded suite exceeds the former 600-run ceiling. Use the
-          # normal 1000-run budget and require completion, with 25m wall time.
+          # The expanded test suite crossed the former 1000-run ceiling while
+          # scanning internal/cli (exit 4 at 1000/1000 runs on run 52525452933).
+          # Raise the budget to 1500 and still require completion with the same
+          # 25m wall time, 10m per-run ceiling, and --repeat 3.
           # --run-timeout: the repeat probe runs one test at -count=10, so a test
           # that builds or execs a real package costs minutes in a single run
           # once the runner is slower than a laptop (measured here: the whole
@@ -271,7 +273,7 @@ jobs:
           # internal/gotest twice (measured: 736 of 1000 runs done, then exit 7).
           # CI scans each PR at 3; nightly runs the same hunt without --short at
           # the default 10 with a 60m wall, so the deeper sweep still happens.
-          ./go-flake-hunter hunt ./... --capsule-dir "$RUNNER_TEMP/capsules" --fail-on-flake --short --repeat 3 --budget 1000 --timeout 25m --run-timeout 10m || rc=$?
+          ./go-flake-hunter hunt ./... --capsule-dir "$RUNNER_TEMP/capsules" --fail-on-flake --short --repeat 3 --budget 1500 --timeout 25m --run-timeout 10m || rc=$?
           shopt -s nullglob
           capsules=("$RUNNER_TEMP"/capsules/gfh_*.json)
           if [ "${#capsules[@]}" -gt 0 ]; then echo "capsules=true" >> "$GITHUB_OUTPUT"; fi
