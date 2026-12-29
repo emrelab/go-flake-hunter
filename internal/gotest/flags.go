@@ -9,17 +9,6 @@ import (
 	"github.com/emrelab/go-flake-hunter/internal/domain"
 )
 
-// BuildTags reads the effective -tags flag from Go's configuration.
-func BuildTags(ctx context.Context, dir string) []string {
-	cmd := commandContext(ctx, "go", "env", "GOFLAGS")
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
-		return nil
-	}
-	return parseBuildTags(string(out))
-}
-
 func parseBuildTags(goflags string) []string {
 	tokens, err := splitGOFLAGS(goflags)
 	if err != nil {
@@ -92,12 +81,21 @@ func PackageFiles(ctx context.Context, dir string, tags []string) (domain.Packag
 	return p, nil
 }
 
-func TargetGoVersion(ctx context.Context, dir string) string {
-	cmd := commandContext(ctx, "go", "env", "GOVERSION")
+// TargetEnv reads GOFLAGS build tags and GOVERSION in one `go env -json` call.
+// ok is false when the query failed or was cancelled.
+func TargetEnv(ctx context.Context, dir string) (tags []string, goVersion string, ok bool) {
+	cmd := commandContext(ctx, "go", "env", "-json", "GOFLAGS", "GOVERSION")
 	cmd.Dir = dir
 	out, err := cmd.Output()
-	if err != nil {
-		return ""
+	if err != nil || ctx.Err() != nil {
+		return nil, "", false
 	}
-	return strings.TrimSpace(string(out))
+	var env struct {
+		GOFLAGS   string `json:"GOFLAGS"`
+		GOVERSION string `json:"GOVERSION"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		return nil, "", false
+	}
+	return parseBuildTags(env.GOFLAGS), strings.TrimSpace(env.GOVERSION), true
 }

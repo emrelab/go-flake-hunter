@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"os"
@@ -162,5 +163,112 @@ func TestAuditB12_TimeoutIsDocumentedAsSoftCeiling(t *testing.T) {
 		if !strings.Contains(string(readme), want) {
 			t.Errorf("README does not state the soft ceiling (%q)", want)
 		}
+	}
+}
+
+func TestScannerTargetEnvIsolationAndCancellation(t *testing.T) {
+	ws := t.TempDir()
+	modA := filepath.Join(ws, "a")
+	modB := filepath.Join(ws, "b")
+	pkgA1 := filepath.Join(modA, "p1")
+	pkgA2 := filepath.Join(modA, "p2")
+	nested := filepath.Join(modA, "sub", "pkg")
+	for _, d := range []string{pkgA1, pkgA2, modB, nested} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range []string{modA, modB, filepath.Join(modA, "sub")} {
+		if err := os.WriteFile(filepath.Join(m, "go.mod"), []byte("module example.com/m\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r1, r2 := goEnvRoot(pkgA1), goEnvRoot(pkgA2); r1 != r2 || r1 != filepath.Clean(modA) {
+		t.Fatalf("sibling packages must share modA root: got %q and %q, want %q", r1, r2, modA)
+	}
+	if goEnvRoot(nested) == goEnvRoot(pkgA1) {
+		t.Fatalf("nested module must not share parent module goEnvRoot")
+	}
+
+	// Cancelled lookup must never populate envCache.
+	var s scanner
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := s.targetEnvFor(cctx, pkgA1); got.goVersion != "" || len(got.tags) != 0 {
+		t.Fatalf("canceled targetEnvFor = %+v, want zero", got)
+	}
+	if s.envCache != nil && len(s.envCache.states) != 0 {
+		t.Fatalf("canceled targetEnvFor polluted envCache: %+v", s.envCache.states)
+	}
+
+	// Even with go.work present, distinct go.mod modules must stay isolated across
+	// GOWORK=off, GOWORK=auto, and explicit GOWORK=<path>.
+	workFile := filepath.Join(ws, "go.work")
+	if err := os.WriteFile(workFile, []byte("go 1.24\n\nuse (\n\t./a\n\t./b\n)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		gowork string
+	}{
+		{"GOWORK=off", "off"},
+		{"GOWORK=auto", "auto"},
+		{"GOWORK=explicit", workFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOWORK", tc.gowork)
+			ra, rb := goEnvRoot(modA), goEnvRoot(modB)
+			if ra == rb {
+				t.Fatalf("%s: distinct modules a and b collapsed to same goEnvRoot %q", tc.name, ra)
+			}
+		})
+	}
+}
+
+func TestHuntAssumeImmutableSourceRequiresFast(t *testing.T) {
+	var out, errBuf strings.Builder
+	code := Execute(t.Context(), []string{"hunt", "--assume-immutable-source", "--fast=false", "."}, IO{Stdout: &out, Stderr: &errBuf})
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2 (ErrUsage); stderr=%s", code, errBuf.String())
+	}
+}
+
+func TestHuntParallelIsolatedTimeoutReturnsIncomplete(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module ptimeout\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := `package ptimeout
+
+import (
+	"flag"
+	"testing"
+	"time"
+)
+
+func TestA(t *testing.T) {
+	t.Parallel()
+	if flag.Lookup("test.parallel").Value.String() == "1" &&
+		flag.Lookup("test.run").Value.String() == "^TestA$" {
+		time.Sleep(3 * time.Second)
+	}
+}
+
+func TestB(t *testing.T) { t.Parallel() }
+`
+	if err := os.WriteFile(filepath.Join(dir, "p_test.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, fast := range []string{"true", "false"} {
+		t.Run("fast="+fast, func(t *testing.T) {
+			var out, errBuf strings.Builder
+			code := Execute(t.Context(), []string{"hunt", dir, "--run-timeout", "1s", "--seeds", "1", "--fast=" + fast, "--format", "json", "--progress", "off"}, IO{Stdout: &out, Stderr: &errBuf})
+			if code != 7 {
+				t.Fatalf("fast=%s: exit=%d, want 7 (incomplete); out=%s err=%s", fast, code, out.String(), errBuf.String())
+			}
+		})
 	}
 }

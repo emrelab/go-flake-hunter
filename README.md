@@ -39,6 +39,8 @@ The generated test has the `goflakehunter` build tag and is expected to fail whi
 
 The scan timeout is checked **between** runs, so an in-flight test may overshoot the wall-clock budget by up to its own run timeout.
 
+For large scans where sources and build inputs stay unchanged throughout the run, `hunt --assume-immutable-source` (experimental, requires `--fast`) reuses each package's built test binary for that single hunt; any change during the hunt — including files mutated by tests themselves — can produce stale results.
+
 Want a project to try first? [Demo Shop](examples/demo-shop/README.md) contains an HTTP service and three deliberately flaky tests.
 
 ## Interactive terminal

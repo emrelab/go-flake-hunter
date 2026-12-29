@@ -95,7 +95,10 @@ the target's own short-skipping tests do not spend the budget) · `--fast`
 directly instead of paying the go tool's fixed cost on every run — measured
 1.7× faster on a 14-test package, and more on packages whose own tests are
 quick; `--fast=false` for toolchain-identical execution). `hunt` also
-takes `--changed` ·
+takes `--assume-immutable-source` (experimental, default `false`, requires
+`--fast`: reuses each package's compiled test binary within a single hunt in a
+private temporary directory; any source or build-input change during the hunt —
+including files mutated by tests themselves — can produce stale results) · `--changed` ·
 `--base REF` · `--baseline FILE` · `--write-baseline` · `--polluter-pkg PKG`
 (cross-binary suspect, see below) · `--sarif FILE` (write SARIF 2.1.0 alongside
 any format — one hunt feeds both the job summary and code scanning). `compile`

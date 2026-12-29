@@ -32,18 +32,19 @@ type huntOptions struct {
 	// addition to whatever --format prints. The GitHub Action needs both —
 	// markdown for the job summary, SARIF for code scanning — from ONE run;
 	// a second hunt would double the budget.
-	sarifPath   string
-	repeat      int
-	dir         string
-	seeds       int
-	budget      int
-	timeout     time.Duration
-	runTimeout  time.Duration
-	verbose     bool
-	failOnFlake bool
-	race        bool
-	short       bool
-	fast        bool // --fast (default true): run the built test binary directly
+	sarifPath             string
+	repeat                int
+	dir                   string
+	seeds                 int
+	budget                int
+	timeout               time.Duration
+	runTimeout            time.Duration
+	verbose               bool
+	failOnFlake           bool
+	race                  bool
+	short                 bool
+	fast                  bool // --fast (default true): run the built test binary directly
+	assumeImmutableSource bool // --assume-immutable-source (hunt-only, experimental): reuse test binaries for one hunt
 	// polluterPkg is the user-typed suspect for the two-binary engine (#6);
 	// polluterDir is it resolved, empty when the flag is absent.
 	polluterPkg string
@@ -156,6 +157,71 @@ type scanner struct {
 	// doubled the subprocess count for no new information.
 	gitMu    sync.Mutex
 	gitState map[string]repoState
+
+	// envCache memoizes GOFLAGS build tags and GOVERSION per workspace/module root,
+	// shared across package worker scanners.
+	envCache *targetEnvCache
+	closeFn  func() error
+}
+
+func (s *scanner) close() {
+	if s.closeFn != nil {
+		_ = s.closeFn()
+	}
+}
+
+type targetEnv struct {
+	tags      []string
+	goVersion string
+}
+
+type targetEnvCache struct {
+	mu     sync.Mutex
+	states map[string]targetEnv
+}
+
+// goEnvRoot returns the nearest ancestor containing go.mod, or dir itself.
+// Caching per module avoids collapsing distinct modules under go.work when
+// GOWORK=off or explicit workspace paths are active.
+func goEnvRoot(dir string) string {
+	cur := filepath.Clean(dir)
+	for {
+		if _, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return filepath.Clean(dir)
+}
+
+func (s *scanner) targetEnvFor(ctx context.Context, dir string) targetEnv {
+	if s.envCache == nil {
+		s.envCache = &targetEnvCache{}
+	}
+	root := goEnvRoot(dir)
+	s.envCache.mu.Lock()
+	if cached, ok := s.envCache.states[root]; ok {
+		s.envCache.mu.Unlock()
+		return cached
+	}
+	s.envCache.mu.Unlock()
+
+	tags, goVer, ok := gotest.TargetEnv(ctx, dir)
+	if !ok {
+		return targetEnv{}
+	}
+	entry := targetEnv{tags: tags, goVersion: goVer}
+	s.envCache.mu.Lock()
+	if s.envCache.states == nil {
+		s.envCache.states = make(map[string]targetEnv)
+	}
+	s.envCache.states[root] = entry
+	s.envCache.mu.Unlock()
+	return entry
 }
 
 // newScanner wires a budgeted, cached runner and the probe registry.
@@ -167,8 +233,13 @@ func newScanner(out IO, o huntOptions, only string) *scanner {
 	// Witness installs and -race always fall back to Exec inside Compiled.
 	inner := &gotest.Exec{Short: o.short, RunTimeout: o.runTimeout}
 	var runner gotest.Runner = inner
+	var closeFn func() error
 	if o.fast {
-		runner = &gotest.Compiled{Inner: inner}
+		compiled := &gotest.Compiled{Inner: inner, ReuseBinaries: o.assumeImmutableSource}
+		runner = compiled
+		if o.assumeImmutableSource {
+			closeFn = compiled.Close
+		}
 	}
 	// Cache OUTSIDE the Compiled: a cached pass must not rebuild.
 	// Budget OUTSIDE the Cache: a cached result still must not spend budget.
@@ -181,7 +252,7 @@ func newScanner(out IO, o huntOptions, only string) *scanner {
 		PolluterDir: o.polluterDir,
 	})
 	cwd, _ := os.Getwd()
-	return &scanner{o: o, out: out, registry: registry, runner: runner, budget: budget, only: only, cwd: cwd, started: time.Now()}
+	return &scanner{o: o, out: out, registry: registry, runner: runner, budget: budget, only: only, cwd: cwd, started: time.Now(), envCache: &targetEnvCache{}, closeFn: closeFn}
 }
 
 // probeTally is one probe's verdicts across every test in the scan.
@@ -505,7 +576,6 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 	}
 	relDir := s.relDir(dir)
 	s.progress.update(relDir, "discovering tests")
-	tags := gotest.BuildTags(ctx, dir)
 
 	// Crash leftover: if the previous run was killed, a witness file remains
 	// and breaks every build in this package.
@@ -544,6 +614,8 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 	}
 
 	s.progress.update(relDir, "analyzing source")
+	env := s.targetEnvFor(ctx, dir)
+	tags := env.tags
 	files, err := gotest.PackageFiles(ctx, dir, tags)
 	if err != nil {
 		s.recordPackageError(relDir, "", err)
@@ -647,7 +719,7 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 		res.Witness.Flags.Short = s.o.short
 		res.Witness.Flags.Tags = tags
 		c := buildCapsule(res.Witness, dir, s.repoStateFor(ctx, dir), pkgFacts, relDir, s.polluterRel())
-		c.Tool.TargetGo = gotest.TargetGoVersion(ctx, dir)
+		c.Tool.TargetGo = env.goVersion
 		c.Note = note
 		if c.Witness.Flags.Race {
 			c.Note = "witness reproduced under -race"
@@ -792,8 +864,13 @@ func hunt(ctx context.Context, args []string, out IO) error {
 	fs.StringVar(&baselinePath, "baseline", "", "known flake list (gate goes red only on NEW flakes)")
 	fs.BoolVar(&writeBaseline, "write-baseline", false,
 		"write the ids found by this run to the baseline file (default .go-flake-hunter/baseline.json)")
+	fs.BoolVar(&o.assumeImmutableSource, "assume-immutable-source", false,
+		"experimental: reuse each package's built test binary for this hunt only (requires --fast; stale if any source or build input changes)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if o.assumeImmutableSource && !o.fast {
+		return domain.Wrap(domain.ErrUsage, "--assume-immutable-source requires --fast")
 	}
 	if err := validateRunFormat(o.format); err != nil {
 		return err
@@ -837,6 +914,7 @@ func hunt(ctx context.Context, args []string, out IO) error {
 	}
 
 	s := newScanner(out, o, "")
+	defer s.close()
 	if baselinePath == "" {
 		path := capsule.DefaultBaselinePath(s.cwd)
 		if writeBaseline || !baselineMissing(path) {
@@ -976,7 +1054,7 @@ func (s *scanner) writePartial(ctx context.Context, t domain.TestID, dir, relDir
 
 	note := partialNote(cause, s.o)
 	c := buildPartialCapsule(t, s.repoStateFor(ctx, dir), relDir, note)
-	c.Tool.TargetGo = gotest.TargetGoVersion(ctx, dir)
+	c.Tool.TargetGo = s.targetEnvFor(ctx, dir).goVersion
 
 	infos := attemptInfos(res)
 	path, err := capsule.NewStore(capsuleDir(s.o.dir, dir)).Write(c)

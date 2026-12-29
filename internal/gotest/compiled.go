@@ -31,8 +31,16 @@ import (
 type Compiled struct {
 	Inner *Exec
 
+	// ReuseBinaries opts into reusing each package's compiled test binary for
+	// the lifetime of this runner (experimental --assume-immutable-source).
+	// Call Close when finished to remove the private temp directory.
+	ReuseBinaries bool
+
 	importPathMu sync.Mutex
 	importPaths  map[string]string
+
+	builtMu sync.Mutex
+	built   map[string]os.FileInfo
 
 	// Stable test binary path per (package dir, tags) — same output path
 	// lets Go reuse the link action; changing -o forces a full relink.
@@ -62,9 +70,19 @@ type Compiled struct {
 
 var _ Runner = (*Compiled)(nil)
 
-// Discover passes through to the inner runner.
+// Discover lists tests and seeds the importPath cache from the structured list output.
 func (c *Compiled) Discover(ctx context.Context, pkgDir string) ([]domain.TestID, error) {
-	return c.Inner.Discover(ctx, pkgDir)
+	tests, err := c.Inner.Discover(ctx, pkgDir)
+	if err == nil && len(tests) > 0 && tests[0].Package != "" {
+		key := filepath.Clean(pkgDir)
+		c.importPathMu.Lock()
+		if c.importPaths == nil {
+			c.importPaths = make(map[string]string)
+		}
+		c.importPaths[key] = tests[0].Package
+		c.importPathMu.Unlock()
+	}
+	return tests, err
 }
 
 // Run executes the compiled test binary directly.
@@ -131,40 +149,63 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	}
 	defer func() { _ = lease.Close() }()
 
-	// Build the test binary with `go test -c`. Use the inner's GoBin so a
-	// configured toolchain is honoured.
+	// Build the test binary with `go test -c`, unless ReuseBinaries already
+	// built this exact binary file for the current hunt.
 	goBin := c.Inner.goBin()
-	buildArgs := []string{"test", "-c", "-o", bin, "."}
-	if len(spec.Tags) > 0 {
-		buildArgs = append(buildArgs, "-tags", formatBuildTags(spec.Tags))
-	}
-	build := commandContext(ctx, goBin, buildArgs...)
-	build.Dir = spec.Package
-
-	var buildBuf bytes.Buffer
-	build.Stdout = &buildBuf
-	build.Stderr = &buildBuf
-
-	buildErr := build.Run()
-
-	// Context cancellation takes precedence.
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-
-	if buildErr != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(buildErr, &exitErr) {
-			// Could not start go at all (missing, bad dir).
-			return nil, domain.Wrap(domain.ErrInternal, "could not start go test -c (%s)", spec.Package)
+	reuse := false
+	if c.ReuseBinaries {
+		c.builtMu.Lock()
+		prev := c.built[bin]
+		c.builtMu.Unlock()
+		if prev != nil {
+			if fi, stErr := os.Stat(bin); stErr == nil && os.SameFile(prev, fi) && fi.Size() == prev.Size() && fi.ModTime().Equal(prev.ModTime()) {
+				reuse = true
+			}
 		}
-		// Build failed (non-zero exit from go test -c). vet failures also appear here.
-		return &domain.RunResult{
-			Spec:        spec,
-			BuildFailed: true,
-			BuildOutput: Normalize(buildBuf.String()),
-			State:       domain.RunIncomplete,
-		}, nil
+	}
+	if !reuse {
+		buildArgs := []string{"test", "-c", "-o", bin, "."}
+		if len(spec.Tags) > 0 {
+			buildArgs = append(buildArgs, "-tags", formatBuildTags(spec.Tags))
+		}
+		build := commandContext(ctx, goBin, buildArgs...)
+		build.Dir = spec.Package
+
+		var buildBuf bytes.Buffer
+		build.Stdout = &buildBuf
+		build.Stderr = &buildBuf
+
+		buildErr := build.Run()
+
+		// Context cancellation takes precedence.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		if buildErr != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(buildErr, &exitErr) {
+				// Could not start go at all (missing, bad dir).
+				return nil, domain.Wrap(domain.ErrInternal, "could not start go test -c (%s)", spec.Package)
+			}
+			// Build failed (non-zero exit from go test -c). vet failures also appear here.
+			return &domain.RunResult{
+				Spec:        spec,
+				BuildFailed: true,
+				BuildOutput: Normalize(buildBuf.String()),
+				State:       domain.RunIncomplete,
+			}, nil
+		}
+		if c.ReuseBinaries {
+			if fi, stErr := os.Stat(bin); stErr == nil {
+				c.builtMu.Lock()
+				if c.built == nil {
+					c.built = make(map[string]os.FileInfo)
+				}
+				c.built[bin] = fi
+				c.builtMu.Unlock()
+			}
+		}
 	}
 
 	// Prepare test binary arguments. -test.paniconexit0 is MANDATORY: without it
@@ -380,7 +421,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 		}
 	}
 
-	return finalizeRun(res, spec.Package, exitCode, timedOut, stderr.String())
+	return finalizeRun(res, spec.Package, exitCode, timedOut, stderr.Bytes())
 }
 
 func retryConverter(ctx context.Context, run func() error) error {
@@ -427,6 +468,20 @@ func (c *Compiled) binPath(pkgDir string, tags []string) (string, error) {
 		name += ".exe"
 	}
 	c.binDirOnce.Do(func() {
+		if c.ReuseBinaries {
+			root, err := os.MkdirTemp("", "gfh-hunt-bin-*")
+			if err != nil {
+				c.binDirErr = err
+				return
+			}
+			if err := os.Chmod(root, 0o700); err != nil {
+				_ = os.RemoveAll(root)
+				c.binDirErr = err
+				return
+			}
+			c.binDir = root
+			return
+		}
 		root, err := TestBinCachePath()
 		if err != nil {
 			c.binDirErr = err
@@ -444,6 +499,17 @@ func (c *Compiled) binPath(pkgDir string, tags []string) (string, error) {
 		return "", c.binDirErr
 	}
 	return filepath.Join(c.binDir, name), nil
+}
+
+// Close removes the private temporary binary directory created by ReuseBinaries.
+func (c *Compiled) Close() error {
+	c.builtMu.Lock()
+	clear(c.built)
+	c.builtMu.Unlock()
+	if !c.ReuseBinaries || c.binDir == "" {
+		return nil
+	}
+	return os.RemoveAll(c.binDir)
 }
 
 // maxTestBinaryCacheBytes bounds the compiled runner's binary cache.
@@ -693,11 +759,12 @@ func (c *Compiled) effectiveGOFLAGS(ctx context.Context) (value string, known bo
 // importPath resolves and memoizes the module import path for a directory,
 // delegating to the inner Exec's exported helper.
 func (c *Compiled) importPath(ctx context.Context, pkgDir string) (string, error) {
+	key := filepath.Clean(pkgDir)
 	c.importPathMu.Lock()
 	if c.importPaths == nil {
 		c.importPaths = make(map[string]string)
 	}
-	if ip, ok := c.importPaths[pkgDir]; ok {
+	if ip, ok := c.importPaths[key]; ok {
 		c.importPathMu.Unlock()
 		return ip, nil
 	}
@@ -709,7 +776,7 @@ func (c *Compiled) importPath(ctx context.Context, pkgDir string) (string, error
 	}
 
 	c.importPathMu.Lock()
-	c.importPaths[pkgDir] = ip
+	c.importPaths[key] = ip
 	c.importPathMu.Unlock()
 	return ip, nil
 }

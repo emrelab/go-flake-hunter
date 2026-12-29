@@ -348,3 +348,19 @@ func TestParallelIgnoresCrossClauseWhenSameClauseExplains(t *testing.T) {
 		}
 	}
 }
+
+func TestParallelPropagatesIsolatedTimeoutWhenConcurrentPasses(t *testing.T) {
+	tgt := parallelTarget(t.TempDir())
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		if s.RunRegex != "" && s.Parallel == 1 {
+			return gotest.Result(s, nil), domain.Wrap(domain.ErrIncomplete, "isolated timeout")
+		}
+		return gotest.Result(s, map[string]domain.Status{
+			"TestAlpha": domain.StatusPass,
+			"TestBeta":  domain.StatusPass,
+		}), nil
+	}}
+	if _, err := (probe.Parallel{}).Probe(t.Context(), tgt, fake); !errors.Is(err, domain.ErrIncomplete) {
+		t.Fatalf("err = %v, want ErrIncomplete (isolated timeout must not be masked by passing concurrent run)", err)
+	}
+}

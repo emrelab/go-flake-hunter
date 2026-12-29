@@ -511,12 +511,15 @@ func TestBuildTagsMatchesGoToolchainAndCancellation(t *testing.T) {
 				}
 			}
 
-			tags := BuildTags(context.Background(), dir)
+			tags, _, ok := TargetEnv(context.Background(), dir)
 			if tc.goflags == "'-tags=alpha" {
 				if tags != nil {
-					t.Fatalf("malformed GOFLAGS=%s: BuildTags=%v, want nil", tc.goflags, tags)
+					t.Fatalf("malformed GOFLAGS=%s: TargetEnv tags=%v, want nil", tc.goflags, tags)
 				}
 				return
+			}
+			if !ok {
+				t.Fatalf("TargetEnv failed for GOFLAGS=%s", tc.goflags)
 			}
 
 			// Clear GOFLAGS before PackageFiles so we verify our parsed tags
@@ -537,7 +540,7 @@ func TestBuildTagsMatchesGoToolchainAndCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got := BuildTags(ctx, dir); got != nil {
-		t.Fatalf("canceled BuildTags = %v, want nil", got)
+	if got, _, ok := TargetEnv(ctx, dir); ok || got != nil {
+		t.Fatalf("canceled TargetEnv = (%v, %v), want (nil, false)", got, ok)
 	}
 }

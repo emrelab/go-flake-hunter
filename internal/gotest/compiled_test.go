@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -824,4 +825,232 @@ func TestCompiledFallbackWhenBinCacheUnavailable(t *testing.T) {
 	if _, err := (&Compiled{Inner: &Exec{}}).Run(cctx, spec); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled err = %v, want context.Canceled", err)
 	}
+}
+
+func TestCompiledDiscoverSeedsImportPathCache(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test -json -list")
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module seedcache\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(dir, "ok_test.go"), "package seedcache\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+
+	c := &Compiled{Inner: &Exec{}}
+	tests, err := c.Discover(t.Context(), dir+string(filepath.Separator)+".")
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(tests) != 1 || tests[0].Package != "seedcache" {
+		t.Fatalf("Discover = %+v, want single test in seedcache", tests)
+	}
+	// Replace Inner.GoBin with a non-existent binary so any go list -f fallback fails loudly.
+	c.Inner = &Exec{GoBin: filepath.Join(dir, "no-such-go")}
+	ip, err := c.importPath(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("importPath after Discover should hit cache, got error: %v", err)
+	}
+	if ip != "seedcache" {
+		t.Fatalf("importPath = %q, want seedcache", ip)
+	}
+}
+
+func countTestCStub(t *testing.T, dir string) (goBin, countFile string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub")
+	}
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Skipf("go not on PATH: %v", err)
+	}
+	countFile = filepath.Join(dir, "test_c_count")
+	goBin = filepath.Join(dir, "go-stub")
+	script := "#!/bin/sh\nif [ \"$1\" = \"test\" ] && [ \"$2\" = \"-c\" ]; then printf 'x\\n' >> \"$GFH_COUNT_FILE\"; fi\nexec \"$GFH_REAL_GO\" \"$@\"\n"
+	if err := os.WriteFile(goBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GFH_REAL_GO", realGo)
+	t.Setenv("GFH_COUNT_FILE", countFile)
+	return goBin, countFile
+}
+
+func TestCompiledReuseBinaries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test -c")
+	}
+
+	// Default runner (ReuseBinaries: false) must see source mutations.
+	t.Run("default_sees_source_mutation", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "go.mod"), "module mut\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(dir, "a_test.go"), "package mut\nimport \"testing\"\nfunc TestX(t *testing.T) {}\n")
+		c := &Compiled{Inner: &Exec{}}
+		spec := domain.RunSpec{Package: dir, Count: 1, Timeout: 30 * time.Second}
+		res1, err := c.Run(t.Context(), spec)
+		if err != nil || !res1.Passed("TestX") {
+			t.Fatalf("first run: %v %v", err, res1.Status("TestX"))
+		}
+		writeFile(t, filepath.Join(dir, "a_test.go"), "package mut\nimport \"testing\"\nfunc TestX(t *testing.T) { t.Fatal(\"changed\") }\n")
+		res2, err := c.Run(t.Context(), spec)
+		if err != nil || !res2.Failed("TestX") {
+			t.Fatalf("default runner missed source mutation: err=%v status=%v", err, res2.Status("TestX"))
+		}
+	})
+
+	// Opt-in reuses binary across runs of same (pkg, tags), isolates distinct
+	// pkg/tags, detects replacement, supports FreshRuns, and cleans up on Close.
+	t.Run("opt_in_build_count_isolation_replacement_cleanup", func(t *testing.T) {
+		stubDir := t.TempDir()
+		goBin, countFile := countTestCStub(t, stubDir)
+		dirA := t.TempDir()
+		dirB := t.TempDir()
+		writeFile(t, filepath.Join(dirA, "go.mod"), "module pkga\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(dirA, "a_test.go"), "//go:build !alt\npackage pkga\nimport (\"os\"; \"testing\")\nfunc TestX(t *testing.T) { if p := os.Getenv(\"MARKER\"); p != \"\" { _ = os.WriteFile(p, []byte(\"1\"), 0o644) } }\n")
+		writeFile(t, filepath.Join(dirA, "b_test.go"), "//go:build alt\npackage pkga\nimport \"testing\"\nfunc TestX(t *testing.T) { t.Fatal(\"alt\") }\n")
+		writeFile(t, filepath.Join(dirB, "go.mod"), "module pkgb\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(dirB, "b_test.go"), "package pkgb\nimport \"testing\"\nfunc TestY(t *testing.T) {}\n")
+
+		c := &Compiled{Inner: &Exec{GoBin: goBin}, ReuseBinaries: true}
+		cached := NewCache(c, 0)
+		specA := domain.RunSpec{Package: dirA, Count: 1, Timeout: 30 * time.Second}
+		for range 3 {
+			res, err := c.Run(t.Context(), specA)
+			if err != nil || !res.Passed("TestX") {
+				t.Fatalf("specA run failed: %v %v", err, res.Status("TestX"))
+			}
+		}
+		if got := countLines(t, countFile); got != 1 {
+			t.Fatalf("test -c count after 3 identical runs = %d, want 1", got)
+		}
+
+		// FreshRuns bypasses outer Cache and executes the real binary.
+		marker := filepath.Join(stubDir, "ran")
+		t.Setenv("MARKER", marker)
+		if _, err := cached.Run(domain.FreshRuns(t.Context()), specA); err != nil {
+			t.Fatalf("FreshRuns run: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("FreshRuns did not execute the real binary: %v", err)
+		}
+		if got := countLines(t, countFile); got != 1 {
+			t.Fatalf("FreshRuns unexpectedly rebuilt: count=%d, want 1", got)
+		}
+
+		// Different tags and different package each trigger their own build.
+		resAlt, err := c.Run(t.Context(), domain.RunSpec{Package: dirA, Tags: []string{"alt"}, Count: 1, Timeout: 30 * time.Second})
+		if err != nil || !resAlt.Failed("TestX") {
+			t.Fatalf("alt tag run: err=%v status=%v", err, resAlt.Status("TestX"))
+		}
+		resB, err := c.Run(t.Context(), domain.RunSpec{Package: dirB, Count: 1, Timeout: 30 * time.Second})
+		if err != nil || !resB.Passed("TestY") {
+			t.Fatalf("dirB run: err=%v status=%v", err, resB.Status("TestY"))
+		}
+		if got := countLines(t, countFile); got != 3 {
+			t.Fatalf("test -c count with alt tag + dirB = %d, want 3", got)
+		}
+
+		// Replacing the cached binary with another compiled binary invalidates
+		// os.SameFile and triggers a rebuild (never executes the wrong binary).
+		binA, err := c.binPath(dirA, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binB, err := c.binPath(dirB, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dataB, err := os.ReadFile(binB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(binA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binA, dataB, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := c.Run(t.Context(), specA); err != nil || !res.Passed("TestX") {
+			t.Fatalf("run after external binary replacement: %v %+v", err, res)
+		}
+		if got := countLines(t, countFile); got != 4 {
+			t.Fatalf("binary replacement did not trigger rebuild: count=%d, want 4", got)
+		}
+
+		// Concurrent workers succeed cleanly.
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := c.Run(t.Context(), specA); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent run error: %v", err)
+		}
+
+		// Cancellation preserves context error, and Close removes private temp dir.
+		cctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := c.Run(cctx, specA); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled err = %v, want context.Canceled", err)
+		}
+		binDir := c.binDir
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := os.Stat(binDir); !os.IsNotExist(err) {
+			t.Fatalf("Close did not remove private bin dir %s: %v", binDir, err)
+		}
+	})
+
+	// Build failure is never cached; fixing the error succeeds and then reuses.
+	t.Run("build_failure_recovery", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "go.mod"), "module bfr\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(dir, "a_test.go"), "package bfr\nfunc TestBroken( {\n")
+		c := &Compiled{Inner: &Exec{}, ReuseBinaries: true}
+		defer func() { _ = c.Close() }()
+		spec := domain.RunSpec{Package: dir, Count: 1, Timeout: 30 * time.Second}
+		res1, err := c.Run(t.Context(), spec)
+		if err != nil || !res1.BuildFailed {
+			t.Fatalf("expected BuildFailed, got err=%v buildFailed=%v", err, res1.BuildFailed)
+		}
+		writeFile(t, filepath.Join(dir, "a_test.go"), "package bfr\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+		res2, err := c.Run(t.Context(), spec)
+		if err != nil || !res2.Passed("TestOK") {
+			t.Fatalf("recovery after build failure: err=%v status=%v", err, res2.Status("TestOK"))
+		}
+	})
+
+	// Fallbacks (Source, Race, Env, GOFLAGS) still delegate to Exec.
+	t.Run("fallbacks_delegate_to_exec", func(t *testing.T) {
+		stubDir := t.TempDir()
+		goBin, countFile := countTestCStub(t, stubDir)
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "go.mod"), "module fb\n\ngo 1.24\n")
+		writeFile(t, filepath.Join(dir, "a_test.go"), "package fb\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+		c := &Compiled{Inner: &Exec{GoBin: goBin}, ReuseBinaries: true}
+		defer func() { _ = c.Close() }()
+		for _, spec := range []domain.RunSpec{
+			{Package: dir, Source: "package fb\n", Count: 1, Timeout: 30 * time.Second},
+			{Package: dir, Race: true, Count: 1, Timeout: 30 * time.Second},
+			{Package: dir, Env: []string{"FOO=1"}, Count: 1, Timeout: 30 * time.Second},
+		} {
+			_, _ = c.Run(t.Context(), spec)
+		}
+		// Non-empty GOFLAGS also delegates to Exec.
+		t.Setenv("GOFLAGS", "-skip=TestNone")
+		cGF := &Compiled{Inner: &Exec{GoBin: goBin}, ReuseBinaries: true}
+		defer func() { _ = cGF.Close() }()
+		_, _ = cGF.Run(t.Context(), domain.RunSpec{Package: dir, Count: 1, Timeout: 30 * time.Second})
+		if got := countLines(t, countFile); got != 0 {
+			t.Fatalf("fallbacks must not invoke go test -c, got %d", got)
+		}
+	})
 }

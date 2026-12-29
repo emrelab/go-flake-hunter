@@ -164,17 +164,17 @@ func (e *Exec) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunResult,
 			spec.Package, tail(stderr.String(), 2))
 	}
 
-	return finalizeRun(res, spec.Package, exitCode, timedOut, stderr.String())
+	return finalizeRun(res, spec.Package, exitCode, timedOut, stderr.Bytes())
 }
 
 // finalizeRun classifies post-stream build failures and package-level errors
 // identically for Exec and Compiled runs.
-func finalizeRun(res *domain.RunResult, pkg string, exitCode int, timedOut bool, stderr string) (*domain.RunResult, error) {
+func finalizeRun(res *domain.RunResult, pkg string, exitCode int, timedOut bool, stderr []byte) (*domain.RunResult, error) {
 	if res.BuildFailed || !timedOut && len(res.Outcomes) == 0 && exitCode != 0 &&
 		(strings.Contains(res.BuildOutput, "[setup failed]") || strings.Contains(res.BuildOutput, "[build failed]")) {
 		res.BuildFailed = true
-		if strings.TrimSpace(res.BuildOutput) == "" {
-			res.BuildOutput = firstLines(stderr, 5)
+		if strings.TrimSpace(res.BuildOutput) == "" && len(stderr) > 0 {
+			res.BuildOutput = firstLines(string(stderr), 5)
 		}
 	}
 	if !res.BuildFailed {
