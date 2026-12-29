@@ -108,7 +108,7 @@ func (p Parallel) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*doma
 
 	// The clause is resolved before candidate collection: an unknown clause is
 	// ErrUnsupportedTest, and it is what makes the split below meaningful.
-	clause, fn, err := p.witnessShape(tgt)
+	clause, fn, err := witnessShape(tgt)
 	if err != nil {
 		return nil, err
 	}
@@ -218,15 +218,6 @@ func (p Parallel) predicate(tgt Target, r gotest.Runner, clause, fn string) sear
 		}
 		return res.Failed(domain.WitnessSubtest(fn, tgt.Test.Name)), nil
 	}
-}
-
-// witnessShape resolves the package clause and a non-colliding function name.
-func (p Parallel) witnessShape(tgt Target) (clause, fn string, err error) {
-	clause, err = harness.ResolveClause(tgt.Facts.Clause, tgt.Test.Name, nil)
-	if err != nil {
-		return "", "", err
-	}
-	return clause, harness.FuncName(tgt.Facts.Clause), nil
 }
 
 // parallelCandidates lists every other test the witness could call, split by

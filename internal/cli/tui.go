@@ -304,23 +304,43 @@ func (m *tuiApp) key(k tuiKey) bool {
 		return false
 	}
 	if k.name == "interrupt" {
-		if m.task != nil {
-			m.task.cancel()
-			m.notice = "Stopping the task and preserving any scan evidence..."
-			return false
-		}
-		if m.editing != "" {
-			m.editing, m.input = "", ""
-			return false
-		}
-		if m.interruptArmed {
-			return true
-		}
-		m.interruptArmed = true
-		m.notice = "Press Ctrl+C again to exit, or use q."
-		return false
+		return m.handleInterrupt()
 	}
 	m.interruptArmed = false
+	if handled, quit := m.handleModal(k); handled {
+		return quit
+	}
+	if handled, quit := m.handleShortcut(k); handled {
+		return quit
+	}
+	return m.handlePageKey(k)
+}
+
+func (m *tuiApp) openPage(page int) {
+	m.page = page
+	m.detail = false
+	m.intent = ""
+}
+
+func (m *tuiApp) handleInterrupt() bool {
+	if m.task != nil {
+		m.task.cancel()
+		m.notice = "Stopping the task and preserving any scan evidence..."
+		return false
+	}
+	if m.editing != "" {
+		m.editing, m.input = "", ""
+		return false
+	}
+	if m.interruptArmed {
+		return true
+	}
+	m.interruptArmed = true
+	m.notice = "Press Ctrl+C again to exit, or use q."
+	return false
+}
+
+func (m *tuiApp) handleModal(k tuiKey) (handled, quit bool) {
 	if m.help {
 		if k.name == "down" || k.text == "j" {
 			m.helpScroll++
@@ -331,14 +351,14 @@ func (m *tuiApp) key(k tuiKey) bool {
 		if k.name == "escape" || k.name == "enter" || k.text == "?" || k.text == "q" {
 			m.help = false
 		}
-		return false
+		return true, false
 	}
 	if m.confirm != "" {
 		if strings.EqualFold(k.text, "y") {
 			if m.confirm == "quit" {
 				// The task can finish while this prompt is open.
 				if m.task == nil {
-					return true
+					return true, true
 				}
 				m.quitAfter = true
 				m.task.cancel()
@@ -350,15 +370,39 @@ func (m *tuiApp) key(k tuiKey) bool {
 		} else if k.name == "escape" || strings.EqualFold(k.text, "n") {
 			m.confirm = ""
 		}
-		return false
+		return true, false
 	}
 	if m.editing != "" {
 		m.editKey(k)
-		return false
+		return true, false
 	}
-	if k.text == "q" {
+	return false, false
+}
+
+func (m *tuiApp) handleShortcut(k tuiKey) (handled, quit bool) {
+	switch k.name {
+	case "tab":
+		m.openPage((m.page + 1) % 4)
+		return true, false
+	case "backtab":
+		m.openPage((m.page + 3) % 4)
+		return true, false
+	case "escape":
+		if m.detail {
+			m.detail = false
+		} else {
+			m.page = 0
+		}
+		m.intent = ""
+		return true, false
+	case "run":
+		m.request("scan", tuiFinding{})
+		return true, false
+	}
+	switch k.text {
+	case "q":
 		if m.task == nil {
-			return true
+			return true, true
 		}
 		if m.task.kind == "workspace" {
 			m.quitAfter = true
@@ -366,83 +410,62 @@ func (m *tuiApp) key(k tuiKey) bool {
 		} else {
 			m.confirm = "quit"
 		}
-		return false
-	}
-	if k.text == "?" {
+		return true, false
+	case "?":
 		m.help = true
 		m.helpScroll = 0
-		return false
-	}
-	if k.name == "tab" || k.name == "backtab" {
-		delta := 1
-		if k.name == "backtab" {
-			delta = 3
-		}
-		m.page = (m.page + delta) % 4
-		m.detail = false
-		m.intent = ""
-		return false
-	}
-	if strings.Contains("1234", k.text) && len(k.text) == 1 {
-		m.page = int(k.text[0] - '1')
-		m.detail = false
-		m.intent = ""
-		return false
-	}
-	if k.name == "escape" {
-		if m.detail {
-			m.detail = false
-		} else {
-			m.page = 0
-		}
-		m.intent = ""
-		return false
-	}
-	if k.text == "n" || k.name == "run" {
+		return true, false
+	case "1", "2", "3", "4":
+		m.openPage(int(k.text[0] - '1'))
+		return true, false
+	case "n":
 		m.request("scan", tuiFinding{})
-		return false
-	}
-	if k.text == "d" {
+		return true, false
+	case "d":
 		m.request("doctor", tuiFinding{})
-		return false
-	}
-	if k.text == "f" {
-		m.page = 1
-		m.detail = false
-		m.intent = ""
-		return false
-	}
-	if k.text == "s" {
+		return true, false
+	case "f":
+		m.openPage(1)
+		return true, false
+	case "s":
 		m.page = 3
-		return false
-	}
-	if k.text == "a" {
+		return true, false
+	case "a":
 		m.page = 2
-		return false
+		return true, false
+	case "/":
+		if m.page == 1 {
+			m.editing = "filter"
+			m.input = m.filter
+			m.cursor = len(m.input)
+			return true, false
+		}
+	case "r":
+		if m.page == 1 {
+			m.findingAction("replay")
+			return true, false
+		}
+	case "g":
+		if m.page == 1 {
+			m.findingAction("preview")
+			return true, false
+		}
+	case "w":
+		if m.page == 2 && m.previewView && m.preview != "" && m.task == nil {
+			m.confirm = "compile"
+			return true, false
+		}
+	case "c":
+		if m.task != nil {
+			m.task.cancel()
+			m.notice = "Stopping safely..."
+			return true, false
+		}
 	}
-	if k.text == "/" && m.page == 1 {
-		m.editing = "filter"
-		m.input = m.filter
-		m.cursor = len(m.input)
-		return false
-	}
-	if k.text == "r" && m.page == 1 {
-		m.findingAction("replay")
-		return false
-	}
-	if k.text == "g" && m.page == 1 {
-		m.findingAction("preview")
-		return false
-	}
-	if k.text == "w" && m.page == 2 && m.previewView && m.preview != "" && m.task == nil {
-		m.confirm = "compile"
-		return false
-	}
-	if k.text == "c" && m.task != nil {
-		m.task.cancel()
-		m.notice = "Stopping safely..."
-		return false
-	}
+	return false, false
+}
+
+func (m *tuiApp) handlePageKey(k tuiKey) bool {
 	if (m.page == 1 && m.detail) || (m.page == 2 && m.previewView) {
 		if k.name == "left" {
 			m.horizontal = max(0, m.horizontal-8)
@@ -452,16 +475,14 @@ func (m *tuiApp) key(k tuiKey) bool {
 		}
 	}
 	delta := 0
-	if k.name == "up" || k.text == "k" {
+	switch {
+	case k.name == "up" || k.text == "k":
 		delta = -1
-	}
-	if k.name == "down" || k.text == "j" {
+	case k.name == "down" || k.text == "j":
 		delta = 1
-	}
-	if k.name == "pageup" {
+	case k.name == "pageup":
 		delta = -max(1, m.height-12)
-	}
-	if k.name == "pagedown" {
+	case k.name == "pagedown":
 		delta = max(1, m.height-12)
 	}
 	switch m.page {
@@ -472,14 +493,11 @@ func (m *tuiApp) key(k tuiKey) bool {
 			case 0:
 				m.request("scan", tuiFinding{})
 			case 1:
-				m.page = 1
-				m.intent = ""
+				m.page, m.intent = 1, ""
 			case 2:
-				m.page = 1
-				m.intent = "replay"
+				m.page, m.intent = 1, "replay"
 			case 3:
-				m.page = 1
-				m.intent = "preview"
+				m.page, m.intent = 1, "preview"
 			case 4:
 				m.request("doctor", tuiFinding{})
 			case 5:

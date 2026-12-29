@@ -103,7 +103,7 @@ func (e *Exec) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunResult,
 		args = append(args, "-race")
 	}
 	if len(spec.Tags) > 0 {
-		args = append(args, "-tags", strings.Join(spec.Tags, ","))
+		args = append(args, "-tags", formatBuildTags(spec.Tags))
 	}
 	if e.Short || spec.Short {
 		args = append(args, "-short")
@@ -145,7 +145,7 @@ func (e *Exec) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunResult,
 	exitCode := 0
 	if runErr != nil {
 		var exitErr *exec.ExitError
-		if !asExitError(runErr, &exitErr) {
+		if !errors.As(runErr, &exitErr) {
 			// Could not start the process at all (go missing, bad dir).
 			return nil, domain.Wrap(domain.ErrInternal, "could not start go test (%s)", spec.Package)
 		}
@@ -164,20 +164,25 @@ func (e *Exec) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunResult,
 			spec.Package, tail(stderr.String(), 2))
 	}
 
-	// Build failure: nothing ran, and the package did not compile.
+	return finalizeRun(res, spec.Package, exitCode, timedOut, stderr.String())
+}
+
+// finalizeRun classifies post-stream build failures and package-level errors
+// identically for Exec and Compiled runs.
+func finalizeRun(res *domain.RunResult, pkg string, exitCode int, timedOut bool, stderr string) (*domain.RunResult, error) {
 	if res.BuildFailed || !timedOut && len(res.Outcomes) == 0 && exitCode != 0 &&
 		(strings.Contains(res.BuildOutput, "[setup failed]") || strings.Contains(res.BuildOutput, "[build failed]")) {
 		res.BuildFailed = true
 		if strings.TrimSpace(res.BuildOutput) == "" {
-			res.BuildOutput = firstLines(stderr.String(), 5)
+			res.BuildOutput = firstLines(stderr, 5)
 		}
 	}
 	if !res.BuildFailed {
 		switch res.State {
 		case domain.RunPackageFailed:
-			return res, domain.Wrap(domain.ErrPackageFailed, "%s", spec.Package)
+			return res, domain.Wrap(domain.ErrPackageFailed, "%s", pkg)
 		case domain.RunIncomplete:
-			return res, domain.Wrap(domain.ErrIncomplete, "%s", spec.Package)
+			return res, domain.Wrap(domain.ErrIncomplete, "%s", pkg)
 		}
 	}
 	return res, nil

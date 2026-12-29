@@ -94,6 +94,27 @@ type PkgFacts struct {
 
 	// Files lists the parsed _test.go files, sorted.
 	Files []string
+
+	// validTests records (clause, name) pairs for functions with a valid
+	// func TestX(*testing.T) signature, verified during Scan without retaining ASTs.
+	validTests     map[validTestKey]struct{}
+	ambiguousTests map[string]struct{}
+}
+
+type validTestKey struct{ clause, name string }
+
+// ValidTest reports whether name was declared as a valid Go test function
+// (func(*testing.T), no receiver, type parameters, or return values) in clause.
+func (f PkgFacts) ValidTest(clause, name string) bool {
+	_, ok := f.validTests[validTestKey{clause: clause, name: name}]
+	return ok
+}
+
+// AmbiguousTest reports whether name was declared in more than one test package
+// clause in the same directory (e.g. both pkg and pkg_test).
+func (f PkgFacts) AmbiguousTest(name string) bool {
+	_, ok := f.ambiguousTests[name]
+	return ok
 }
 
 // Clauses returns the distinct package clauses in the directory, sorted.

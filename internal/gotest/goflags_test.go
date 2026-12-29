@@ -14,11 +14,13 @@ package gotest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -425,4 +427,117 @@ func countLines(t *testing.T, path string) int {
 		return 0
 	}
 	return strings.Count(string(data), "\n")
+}
+
+func TestBuildTagsGOFLAGS(t *testing.T) {
+	cases := []struct {
+		name    string
+		goflags string
+		want    []string
+	}{
+		{"empty", "", nil},
+		{"comma separated", "-tags=alpha,beta", []string{"alpha", "beta"}},
+		{"double dash", "--tags=alpha,beta", []string{"alpha", "beta"}},
+		{"single quoted space separated", "'-tags=alpha beta'", []string{"alpha", "beta"}},
+		{"double quoted space separated", "\"--tags=alpha beta\"", []string{"alpha", "beta"}},
+		{"mixed comma and space keeps comma tag literal", "'-tags=alpha,beta gamma'", []string{"alpha,beta", "gamma"}},
+		{"quoted tag value inside unquoted flag", "-tags='alpha'", []string{"alpha"}},
+		{"multiple flags", "-trimpath '-tags=alpha beta' -count=1", []string{"alpha", "beta"}},
+		{"repeated tags last wins", "-tags=a -tags=b", []string{"b"}},
+		{"empty trailing tags clears earlier", "-tags=a -tags=", nil},
+		{"malformed quote", "'-tags=alpha", nil},
+		{"malformed inner quote", "-tags='alpha", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseBuildTags(tc.goflags)
+			if len(got) != len(tc.want) {
+				t.Fatalf("parseBuildTags(%q) = %v, want %v", tc.goflags, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("parseBuildTags(%q)[%d] = %q, want %q", tc.goflags, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestBuildTagsMatchesGoToolchainAndCancellation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go env/list")
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module tagcheck\n\ngo 1.24\n")
+	for _, tag := range []string{"alpha", "beta", "gamma", "a", "b"} {
+		writeFile(t, filepath.Join(dir, tag+"_test.go"),
+			"//go:build "+tag+"\n\npackage tagcheck\nimport \"testing\"\nfunc Test_"+tag+"(t *testing.T) {}\n")
+	}
+
+	matrix := []struct {
+		goflags    string
+		wantGoErr  bool
+		wantFwdErr bool
+		wantFiles  []string
+	}{
+		{"-tags=alpha,beta", false, false, []string{"alpha_test.go", "beta_test.go"}},
+		{"'-tags=alpha beta'", false, false, []string{"alpha_test.go", "beta_test.go"}},
+		{"'-tags=alpha,beta gamma'", true, true, nil},
+		{"-tags='alpha,beta'", true, true, nil},
+		{"-tags='alpha'", false, false, []string{"alpha_test.go"}},
+		{"--tags=alpha,beta", false, false, []string{"alpha_test.go", "beta_test.go"}},
+		{"-tags=a -tags=b", false, false, []string{"b_test.go"}},
+		{"-tags=a -tags=", false, false, nil},
+		{"'-tags=alpha", true, false, nil},
+	}
+	for _, tc := range matrix {
+		t.Run(tc.goflags, func(t *testing.T) {
+			t.Setenv("GOFLAGS", tc.goflags)
+
+			// Ground truth from real `go list -e -json .` under GOFLAGS.
+			cmd := exec.Command("go", "list", "-e", "-json", ".")
+			cmd.Dir = dir
+			raw, goErr := cmd.Output()
+			if (goErr != nil) != tc.wantGoErr {
+				t.Fatalf("real go list with GOFLAGS=%s: err=%v, wantErr=%v", tc.goflags, goErr, tc.wantGoErr)
+			}
+			var goPkg domain.PackageFiles
+			if goErr == nil {
+				if err := json.Unmarshal(raw, &goPkg); err != nil {
+					t.Fatalf("unmarshal go list: %v", err)
+				}
+				if !slices.Equal(goPkg.TestGoFiles, tc.wantFiles) {
+					t.Fatalf("real go list TestGoFiles=%v, want %v", goPkg.TestGoFiles, tc.wantFiles)
+				}
+			}
+
+			tags := BuildTags(context.Background(), dir)
+			if tc.goflags == "'-tags=alpha" {
+				if tags != nil {
+					t.Fatalf("malformed GOFLAGS=%s: BuildTags=%v, want nil", tc.goflags, tags)
+				}
+				return
+			}
+
+			// Clear GOFLAGS before PackageFiles so we verify our parsed tags
+			// reproduce the exact same toolchain result when forwarded via -tags.
+			t.Setenv("GOFLAGS", "")
+			files, err := PackageFiles(context.Background(), dir, tags)
+			if (err != nil) != tc.wantFwdErr {
+				t.Fatalf("PackageFiles(%v): err=%v, wantErr=%v", tags, err, tc.wantFwdErr)
+			}
+			if err != nil {
+				return
+			}
+			if !slices.Equal(files.TestGoFiles, goPkg.TestGoFiles) {
+				t.Fatalf("GOFLAGS=%s -> tags=%v -> TestGoFiles=%v, want %v", tc.goflags, tags, files.TestGoFiles, goPkg.TestGoFiles)
+			}
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := BuildTags(ctx, dir); got != nil {
+		t.Fatalf("canceled BuildTags = %v, want nil", got)
+	}
 }

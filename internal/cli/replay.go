@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"slices"
@@ -131,16 +133,7 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 	// "verified".)
 	var firstErr error
 	if c.Kind != domain.KindEnv {
-		iso := domain.RunSpec{
-			Package:  pkgDir,
-			RunRegex: "^" + c.Witness.Victim.Name + "$",
-			Count:    1,
-			Parallel: 1,
-			Short:    spec.Short,
-			Tags:     spec.Tags,
-			Race:     spec.Race,
-		}
-		firstErr = requireIsolatedPass(ctx, runner, iso, c.Witness.Victim.Name)
+		firstErr = requireIsolatedPass(ctx, runner, isolatedVictimSpec(pkgDir, c), c.Witness.Victim.Name)
 	}
 	runVictim := func(spec domain.RunSpec) (bool, error) {
 		res, err := runner.Run(ctx, spec)
@@ -222,34 +215,48 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 
 	_, _ = fmt.Fprintf(out.Stdout, "\ncapsule: %s (%s)\n", c.ID, c.Kind)
 	_, _ = fmt.Fprintf(out.Stdout, "victim : %s\n", c.Witness.Victim.Name)
-	_, _ = fmt.Fprintf(out.Stdout, "run    : %s\n", replayRoundSummary(failed, completed, n))
-
-	// An interrupted replay has no verdict. Without this the run fell through to
-	// "0/N reproduced → the flake may already be fixed", i.e. a build error read
-	// as a fixed flake — the one wrong answer this command exists to avoid.
-	if firstErr != nil {
-		if errors.Is(firstErr, domain.ErrBuildFailed) {
-			_, _ = fmt.Fprintln(out.Stdout, "result : package does not build — the witness could not be run")
-		} else {
-			_, _ = fmt.Fprintf(out.Stdout, "result : %v\n", firstErr)
-		}
-		return firstErr
+	errMsg := ""
+	if errors.Is(firstErr, domain.ErrBuildFailed) {
+		errMsg = "package does not build — the witness could not be run"
 	}
+	notReproMsg := "never reproduced — the flake may already be fixed (stale capsule)"
+	if c.Kind == domain.KindEnv {
+		notReproMsg = "the environment comparison did not change the test outcome"
+	}
+	return writeReplayOutcome(out.Stdout, 7, failed, completed, n, firstErr, errMsg, notReproMsg)
+}
 
-	_, _ = fmt.Fprintf(out.Stdout, "rounds : %d/%d completed\n", completed, n)
+func isolatedVictimSpec(pkgDir string, c domain.Capsule) domain.RunSpec {
+	return domain.RunSpec{
+		Package:  pkgDir,
+		RunRegex: "^" + c.Witness.Victim.Name + "$",
+		Count:    1,
+		Parallel: 1,
+		Short:    c.Witness.Flags.Short,
+		Tags:     c.Witness.Flags.Tags,
+		Race:     c.Witness.Flags.Race,
+	}
+}
+
+// writeReplayOutcome renders the run/rounds/result block identically for
+// same-binary and cross-binary replays. An interrupted replay returns runErr
+// without claiming the flake is fixed.
+func writeReplayOutcome(w io.Writer, labelWidth, failed, completed, n int, runErr error, errMsg, notReproMsg string) error {
+	_, _ = fmt.Fprintf(w, "%-*s: %s\n", labelWidth, "run", replayRoundSummary(failed, completed, n))
+	if runErr != nil {
+		_, _ = fmt.Fprintf(w, "%-*s: %s\n", labelWidth, "result", cmp.Or(errMsg, runErr.Error()))
+		return runErr
+	}
+	_, _ = fmt.Fprintf(w, "%-*s: %d/%d completed\n", labelWidth, "rounds", completed, n)
 	switch {
 	case failed == n && n > 0:
-		_, _ = fmt.Fprintf(out.Stdout, "result : reproduced in all %d/%d runs\n", failed, n)
+		_, _ = fmt.Fprintf(w, "%-*s: reproduced in all %d/%d runs\n", labelWidth, "result", failed, n)
 		return nil
 	case failed == 0:
-		if c.Kind == domain.KindEnv {
-			_, _ = fmt.Fprintln(out.Stdout, "result : the environment comparison did not change the test outcome")
-			return domain.ErrNotReproduced
-		}
-		_, _ = fmt.Fprintln(out.Stdout, "result : never reproduced — the flake may already be fixed (stale capsule)")
+		_, _ = fmt.Fprintf(w, "%-*s: %s\n", labelWidth, "result", notReproMsg)
 		return domain.ErrNotReproduced
 	default:
-		_, _ = fmt.Fprintf(out.Stdout, "result : flaky (%d/%d) — probabilistic\n", failed, n)
+		_, _ = fmt.Fprintf(w, "%-*s: flaky (%d/%d) — probabilistic\n", labelWidth, "result", failed, n)
 		return domain.Wrap(domain.ErrNotReproducible, "reproduced in %d/%d runs", failed, n)
 	}
 }
@@ -495,20 +502,5 @@ func replayCross(ctx context.Context, c domain.Capsule, pkgArg string, n int, po
 	_, _ = fmt.Fprintf(out.Stdout, "\ncapsule  : %s (%s, cross-binary)\n", c.ID, c.Kind)
 	_, _ = fmt.Fprintf(out.Stdout, "victim   : %s\n", c.Witness.Victim.Name)
 	_, _ = fmt.Fprintf(out.Stdout, "polluter : %s (%s)\n", strings.Join(names, ", "), polluterDir)
-	_, _ = fmt.Fprintf(out.Stdout, "run      : %s\n", replayRoundSummary(failed, completed, n))
-	if err != nil {
-		_, _ = fmt.Fprintf(out.Stdout, "result   : %v\n", err)
-		return err
-	}
-	_, _ = fmt.Fprintf(out.Stdout, "rounds   : %d/%d completed\n", completed, n)
-	if failed == n && n > 0 {
-		_, _ = fmt.Fprintf(out.Stdout, "result   : reproduced in all %d/%d runs\n", failed, n)
-		return nil
-	}
-	if failed == 0 {
-		_, _ = fmt.Fprintln(out.Stdout, "result   : not reproduced — the pollution may already be fixed")
-		return domain.ErrNotReproduced
-	}
-	_, _ = fmt.Fprintf(out.Stdout, "result   : flaky (%d/%d) — probabilistic\n", failed, n)
-	return domain.Wrap(domain.ErrNotReproducible, "reproduced in %d/%d runs", failed, n)
+	return writeReplayOutcome(out.Stdout, 9, failed, completed, n, err, "", "not reproduced — the pollution may already be fixed")
 }

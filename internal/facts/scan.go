@@ -54,10 +54,12 @@ func Scan(dir string, active ...domain.PackageFiles) (PkgFacts, error) {
 		TestSubtests:   map[string]bool{},
 		TestParallel:   map[string]bool{},
 		TestSynctest:   map[string]bool{},
+		validTests:     map[validTestKey]struct{}{},
 	}
 
 	fset := token.NewFileSet()
 	var parsed []*ast.File
+	var pendingT []validTestKey
 
 	for _, name := range testFiles {
 		path := filepath.Join(dir, name)
@@ -73,6 +75,7 @@ func Scan(dir string, active ...domain.PackageFiles) (PkgFacts, error) {
 		f.Files = append(f.Files, name)
 
 		clause := file.Name.Name
+		testingPkg, testingDot := testingImport(file)
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Name == nil {
@@ -80,11 +83,24 @@ func Scan(dir string, active ...domain.PackageFiles) (PkgFacts, error) {
 			}
 			fnName := fn.Name.Name
 			if strings.HasPrefix(fnName, "Test") {
-				f.Clause[fnName] = clause
+				if prev, exists := f.Clause[fnName]; exists && prev != clause {
+					if f.ambiguousTests == nil {
+						f.ambiguousTests = map[string]struct{}{}
+					}
+					f.ambiguousTests[fnName] = struct{}{}
+				} else {
+					f.Clause[fnName] = clause
+				}
 				// First declaration wins: a redefinition would not compile
 				// anyway, and a map that changes mid-scan is a trap.
 				if _, dup := f.TestPos[fnName]; !dup {
 					f.TestPos[fnName] = Pos{File: path, Line: fset.Position(fn.Pos()).Line}
+				}
+				switch classifyTestParam(fn, testingPkg, testingDot) {
+				case testParamValid:
+					f.validTests[validTestKey{clause: clause, name: fnName}] = struct{}{}
+				case testParamUnqualifiedT:
+					pendingT = append(pendingT, validTestKey{clause: clause, name: fnName})
 				}
 			}
 			if fnName == "TestMain" {
@@ -93,6 +109,14 @@ func Scan(dir string, active ...domain.PackageFiles) (PkgFacts, error) {
 		}
 	}
 	sort.Strings(f.Files)
+
+	var aliases map[validTestKey]string
+	if len(pendingT) > 0 {
+		aliases = map[validTestKey]string{}
+		for _, file := range parsed {
+			collectTestingAliases(aliases, file)
+		}
+	}
 
 	globals := collectGlobals(parsed)
 
@@ -154,6 +178,9 @@ func Scan(dir string, active ...domain.PackageFiles) (PkgFacts, error) {
 		if err != nil {
 			continue
 		}
+		if len(pendingT) > 0 {
+			collectTestingAliases(aliases, file)
+		}
 		f.ExternalDependencies = append(f.ExternalDependencies, externalDependencies([]*ast.File{file})...)
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -179,9 +206,125 @@ func Scan(dir string, active ...domain.PackageFiles) (PkgFacts, error) {
 	for k, vals := range f.EnvValues {
 		f.EnvValues[k] = dedupeSort(vals)
 	}
+	for _, k := range pendingT {
+		if resolvesToTestingT(aliases, k.clause) {
+			f.validTests[k] = struct{}{}
+		}
+	}
+
 	f.ExternalDependencies = dedupeSort(f.ExternalDependencies)
 	f.ImportPath = files.ImportPath
 	return f, nil
+}
+
+// collectTestingAliases records package-level type aliases (`type X = ...`)
+// into aliases: "" marks a direct alias of testing.T; any other value names
+// the next identifier in the same package clause.
+func collectTestingAliases(aliases map[validTestKey]string, file *ast.File) {
+	clause := file.Name.Name
+	testingPkg, testingDot := testingImport(file)
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || !ts.Assign.IsValid() || ts.Name == nil || ts.TypeParams != nil {
+				continue
+			}
+			key := validTestKey{clause: clause, name: ts.Name.Name}
+			switch rhs := ts.Type.(type) {
+			case *ast.SelectorExpr:
+				if pkg, ok := rhs.X.(*ast.Ident); ok && testingPkg != "" && pkg.Name == testingPkg && rhs.Sel.Name == "T" {
+					aliases[key] = ""
+				}
+			case *ast.Ident:
+				if testingDot && rhs.Name == "T" && ts.Name.Name != "T" {
+					aliases[key] = ""
+				} else {
+					aliases[key] = rhs.Name
+				}
+			}
+		}
+	}
+}
+
+// resolvesToTestingT reports whether type T in clause resolves through
+// package-level type aliases to testing.T, stopping safely on cycles.
+func resolvesToTestingT(aliases map[validTestKey]string, clause string) bool {
+	seen := map[string]bool{}
+	for cur := "T"; ; {
+		target, ok := aliases[validTestKey{clause: clause, name: cur}]
+		if !ok {
+			return false
+		}
+		if target == "" {
+			return true
+		}
+		if seen[cur] {
+			return false
+		}
+		seen[cur] = true
+		cur = target
+	}
+}
+
+// testingImport extracts the local package identifier (or dot-import flag) for
+// the standard "testing" package once per file.
+func testingImport(file *ast.File) (pkgName string, dot bool) {
+	for _, imp := range file.Imports {
+		if imp.Path == nil || (imp.Path.Value != `"testing"` && imp.Path.Value != "`testing`") {
+			continue
+		}
+		if imp.Name == nil {
+			return "testing", false
+		}
+		if imp.Name.Name == "." {
+			return "", true
+		}
+		if imp.Name.Name != "_" {
+			return imp.Name.Name, false
+		}
+	}
+	return "", false
+}
+
+type testParamKind uint8
+
+const (
+	testParamInvalid testParamKind = iota
+	testParamValid
+	testParamUnqualifiedT
+)
+
+// classifyTestParam mirrors cmd/go/internal/load/test.go isTestFunc("T")
+// plus Go's type-parameter check, deferring alias lookup only for *T.
+func classifyTestParam(fn *ast.FuncDecl, testingPkg string, testingDot bool) testParamKind {
+	t := fn.Type
+	if fn.Recv != nil || t == nil || t.TypeParams != nil ||
+		(t.Results != nil && len(t.Results.List) != 0) ||
+		t.Params == nil || len(t.Params.List) != 1 || len(t.Params.List[0].Names) > 1 {
+		return testParamInvalid
+	}
+	ptr, ok := t.Params.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return testParamInvalid
+	}
+	switch typ := ptr.X.(type) {
+	case *ast.SelectorExpr:
+		if pkg, ok := typ.X.(*ast.Ident); ok && testingPkg != "" && pkg.Name == testingPkg && typ.Sel.Name == "T" {
+			return testParamValid
+		}
+	case *ast.Ident:
+		if typ.Name == "T" {
+			if testingDot {
+				return testParamValid
+			}
+			return testParamUnqualifiedT
+		}
+	}
+	return testParamInvalid
 }
 
 // collectGlobals returns the names of package-level vars and consts in all

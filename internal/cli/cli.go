@@ -52,10 +52,7 @@ type IO struct {
 type Command struct {
 	Name    string
 	Summary string
-	// Task is the development task that introduced the command
-	// (docs/ARCHITECTURE.md §12). 0 -> shipped in this release.
-	Task int
-	Run  func(ctx context.Context, args []string, out IO) error
+	Run     func(ctx context.Context, args []string, out IO) error
 }
 
 // Execute routes arguments to a command and returns the exit code.
@@ -100,10 +97,6 @@ func Execute(ctx context.Context, args []string, out IO) int {
 	for _, c := range cmds {
 		if c.Name != name {
 			continue
-		}
-		if c.Run == nil {
-			_, _ = fmt.Fprintf(out.Stderr, "go-flake-hunter: %q not implemented yet (task %d)\n", c.Name, c.Task)
-			return domain.ExitUsage
 		}
 		err := c.Run(ctx, args[1:], out)
 		if err == nil {

@@ -261,7 +261,7 @@ func (p Order) minimize(ctx context.Context, tgt Target, r gotest.Runner, order 
 	// ("undefined: TestOther"). A mixed-clause polluter therefore needs a measured top-level selection.
 	same, cross := splitByClause(candidates, tgt.Facts.Clause, tgt.Test.Name)
 
-	clause, fn, err := p.witnessShape(tgt)
+	clause, fn, err := witnessShape(tgt)
 	if err != nil {
 		return nil, err
 	}
@@ -288,11 +288,7 @@ func (p Order) minimize(ctx context.Context, tgt Target, r gotest.Runner, order 
 		return nil, ErrNotReproduced
 	}
 
-	steps := make([]domain.Step, 0, len(min)+1)
-	for _, t := range min {
-		steps = append(steps, domain.Step{Label: domain.PolluterLabel(t.Name), Test: t})
-	}
-	steps = append(steps, domain.Step{Label: domain.VictimLabel(tgt.Test.Name), Test: tgt.Test})
+	steps := orderSteps(min, tgt.Test)
 
 	w := &domain.Witness{
 		Kind:      domain.KindOrder,
@@ -321,11 +317,7 @@ func (p Order) minimize(ctx context.Context, tgt Target, r gotest.Runner, order 
 // search into a self-fulfilling prophecy.
 func (p Order) predicate(tgt Target, r gotest.Runner, clause, fn string) search.Predicate {
 	return func(ctx context.Context, subset []domain.TestID) (bool, error) {
-		steps := make([]domain.Step, 0, len(subset)+1)
-		for _, t := range subset {
-			steps = append(steps, domain.Step{Label: domain.PolluterLabel(t.Name), Test: t})
-		}
-		steps = append(steps, domain.Step{Label: domain.VictimLabel(tgt.Test.Name), Test: tgt.Test})
+		steps := orderSteps(subset, tgt.Test)
 
 		// The lock is held from install to remove: if another process builds
 		// the package in between, it sees the witness and gets an unknown test error.
@@ -361,8 +353,16 @@ func (p Order) predicate(tgt Target, r gotest.Runner, clause, fn string) search.
 	}
 }
 
+func orderSteps(subset []domain.TestID, victim domain.TestID) []domain.Step {
+	steps := make([]domain.Step, 0, len(subset)+1)
+	for _, t := range subset {
+		steps = append(steps, domain.Step{Label: domain.PolluterLabel(t.Name), Test: t})
+	}
+	return append(steps, domain.Step{Label: domain.VictimLabel(victim.Name), Test: victim})
+}
+
 // witnessShape resolves the package clause and a non-colliding function name.
-func (p Order) witnessShape(tgt Target) (clause, fn string, err error) {
+func witnessShape(tgt Target) (clause, fn string, err error) {
 	clause, err = harness.ResolveClause(tgt.Facts.Clause, tgt.Test.Name, nil)
 	if err != nil {
 		return "", "", err

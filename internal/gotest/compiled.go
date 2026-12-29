@@ -136,7 +136,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	goBin := c.Inner.goBin()
 	buildArgs := []string{"test", "-c", "-o", bin, "."}
 	if len(spec.Tags) > 0 {
-		buildArgs = append(buildArgs, "-tags", strings.Join(spec.Tags, ","))
+		buildArgs = append(buildArgs, "-tags", formatBuildTags(spec.Tags))
 	}
 	build := commandContext(ctx, goBin, buildArgs...)
 	build.Dir = spec.Package
@@ -154,7 +154,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 
 	if buildErr != nil {
 		var exitErr *exec.ExitError
-		if !asExitError(buildErr, &exitErr) {
+		if !errors.As(buildErr, &exitErr) {
 			// Could not start go at all (missing, bad dir).
 			return nil, domain.Wrap(domain.ErrInternal, "could not start go test -c (%s)", spec.Package)
 		}
@@ -230,7 +230,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	exitCode := 0
 	if runErr != nil {
 		var exitErr *exec.ExitError
-		if !asExitError(runErr, &exitErr) {
+		if !errors.As(runErr, &exitErr) {
 			return nil, domain.Wrap(domain.ErrInternal, "could not start go test binary (%s)", spec.Package)
 		}
 		exitCode = exitErr.ExitCode()
@@ -380,23 +380,7 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 		}
 	}
 
-	// Build failure post-check (copied verbatim from Exec.Run).
-	if res.BuildFailed || len(res.Outcomes) == 0 && exitCode != 0 &&
-		(strings.Contains(res.BuildOutput, "[setup failed]") || strings.Contains(res.BuildOutput, "[build failed]")) {
-		res.BuildFailed = true
-		if strings.TrimSpace(res.BuildOutput) == "" {
-			res.BuildOutput = firstLines(stderr.String(), 5)
-		}
-	}
-	if !res.BuildFailed {
-		switch res.State {
-		case domain.RunPackageFailed:
-			return res, domain.Wrap(domain.ErrPackageFailed, "%s", spec.Package)
-		case domain.RunIncomplete:
-			return res, domain.Wrap(domain.ErrIncomplete, "%s", spec.Package)
-		}
-	}
-	return res, nil
+	return finalizeRun(res, spec.Package, exitCode, timedOut, stderr.String())
 }
 
 func retryConverter(ctx context.Context, run func() error) error {

@@ -1,12 +1,10 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,14 +118,14 @@ func compileCmd(ctx context.Context, args []string, out IO) error {
 
 	if dryRun {
 		cwd, _ := os.Getwd()
-		_, _ = fmt.Fprintf(out.Stdout, "will write: %s\n", tuiDisplayPaths(filepath.Join(pkgDir, compile.OutputName(pkgDir, sourceFile(pkgDir, c.Witness.Victim.Name), c.Witness.Victim.Name)), cwd))
+		_, _ = fmt.Fprintf(out.Stdout, "will write: %s\n", tuiDisplayPaths(filepath.Join(pkgDir, compile.OutputName(pkgDir, targetSourceFile(pkgDir, c.Witness.Victim.Name), c.Witness.Victim.Name)), cwd))
 		_, _ = fmt.Fprintf(out.Stdout, "command   : %s\n", tuiDisplayPaths(compile.CommandLine(display), cwd))
 		return nil
 	}
 
 	path, err := compile.Write(display, clause, compile.Options{
 		Dir:            pkgDir,
-		SourceFile:     sourceFile(pkgDir, c.Witness.Victim.Name),
+		SourceFile:     targetSourceFile(pkgDir, c.Witness.Victim.Name),
 		Write:          true,
 		ExpectedSource: out.ExpectedRegression,
 	})
@@ -179,59 +177,24 @@ func compileClause(c domain.Capsule, f facts.PkgFacts) (string, error) {
 			polluters = append(polluters, step.Func())
 		}
 	}
+	names := make([]string, 0, len(polluters)+1)
+	names = append(names, polluters...)
+	names = append(names, victim.Name)
+	for _, name := range names {
+		if f.AmbiguousTest(name) {
+			return "", domain.Wrap(domain.ErrUnsupportedTest, "%q is declared in multiple test package clauses; witness package is ambiguous", name)
+		}
+	}
 	clause, err := harness.ResolveClause(f.Clause, victim.Name, polluters)
 	if err != nil {
 		return "", err
 	}
-	files := map[string]*ast.File{}
-	for _, name := range append(polluters, victim.Name) {
-		path := f.TestPos[name].File
-		file := files[path]
-		if file == nil {
-			file, err = parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
-			if err != nil {
-				return "", domain.Wrap(domain.ErrUnsupportedTest, "cannot read test declaration %q: %v", name, err)
-			}
-			files[path] = file
-		}
-		if file.Name.Name != clause || !declaresTest(file, name) {
+	for _, name := range names {
+		if !f.ValidTest(clause, name) {
 			return "", domain.Wrap(domain.ErrUnsupportedTest, "%q is not a Go test function in package %s", name, clause)
 		}
 	}
 	return clause, nil
-}
-
-func declaresTest(file *ast.File, name string) bool {
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != name || fn.Recv != nil {
-			continue
-		}
-		t := fn.Type
-		if t.TypeParams != nil || t.Results != nil && len(t.Results.List) != 0 ||
-			len(t.Params.List) != 1 || len(t.Params.List[0].Names) > 1 {
-			return false
-		}
-		ptr, ok := t.Params.List[0].Type.(*ast.StarExpr)
-		if !ok {
-			return false
-		}
-		switch typ := ptr.X.(type) {
-		case *ast.Ident:
-			return typ.Name == "T"
-		case *ast.SelectorExpr:
-			pkg, ok := typ.X.(*ast.Ident)
-			if !ok || typ.Sel.Name != "T" {
-				return false
-			}
-			for _, imp := range file.Imports {
-				if imp.Path.Value == `"testing"` || imp.Path.Value == "`testing`" {
-					return imp.Name == nil && pkg.Name == "testing" || imp.Name != nil && pkg.Name == imp.Name.Name
-				}
-			}
-		}
-	}
-	return false
 }
 
 // verifyCompiled runs the artifact once, exactly as the user would, and returns
@@ -251,16 +214,7 @@ func verifyCompiled(ctx context.Context, r gotest.Runner, dir string, c domain.C
 	// flake if the victim passes alone. A victim changed to fail unconditionally
 	// would otherwise verify an artifact that attributes an unrelated failure.
 	if c.Kind != domain.KindEnv {
-		iso := domain.RunSpec{
-			Package:  dir,
-			RunRegex: "^" + c.Witness.Victim.Name + "$",
-			Count:    1,
-			Parallel: 1,
-			Tags:     c.Witness.Flags.Tags,
-			Short:    c.Witness.Flags.Short,
-			Race:     c.Witness.Flags.Race,
-		}
-		if err := requireIsolatedPass(ctx, r, iso, c.Witness.Victim.Name); err != nil {
+		if err := requireIsolatedPass(ctx, r, isolatedVictimSpec(dir, c), c.Witness.Victim.Name); err != nil {
 			return "", err
 		}
 	}
@@ -325,7 +279,7 @@ func firstBuildLine(s string) string {
 // (<pkg>/.go-flake-hunter/.go-flake-hunter) and report "capsule not found" for a file
 // sitting right there.
 func resolveCapsule(args []string, dirFlag, pkgFlag string) (id, storeDir, pkgDir string, err error) {
-	pkg := pkgOrDefault(pkgFlag, ".")
+	pkg := cmp.Or(pkgFlag, ".")
 
 	switch {
 	case len(args) > 1:
@@ -335,7 +289,7 @@ func resolveCapsule(args []string, dirFlag, pkgFlag string) (id, storeDir, pkgDi
 		if st, statErr := os.Stat(arg); statErr == nil && !st.IsDir() {
 			// A path to a capsule file: the store is its directory.
 			store := filepath.Dir(arg)
-			return stemExt(arg), store, pkgOrDefault(pkgFlag, filepath.Dir(store)), nil
+			return stemExt(arg), store, cmp.Or(pkgFlag, filepath.Dir(store)), nil
 		}
 		if st, statErr := os.Stat(arg); statErr == nil && st.IsDir() {
 			id, pkgDir, err = newestIn(capsuleDir(dirFlag, arg), arg)
@@ -346,7 +300,7 @@ func resolveCapsule(args []string, dirFlag, pkgFlag string) (id, storeDir, pkgDi
 		// directory is given, the store comes from --capsule-dir, not from cwd.
 		if filepath.Ext(arg) == ".json" {
 			if d := filepath.Dir(arg); d != "." {
-				return stemExt(arg), d, pkgOrDefault(pkgFlag, filepath.Dir(d)), nil
+				return stemExt(arg), d, cmp.Or(pkgFlag, filepath.Dir(d)), nil
 			}
 			return stemExt(arg), capsuleDir(dirFlag, pkg), pkg, nil
 		}
@@ -354,13 +308,6 @@ func resolveCapsule(args []string, dirFlag, pkgFlag string) (id, storeDir, pkgDi
 	}
 	id, pkgDir, err = newestIn(capsuleDir(dirFlag, pkg), pkg)
 	return id, capsuleDir(dirFlag, pkgDir), pkgDir, err
-}
-
-func pkgOrDefault(pkg, fallback string) string {
-	if pkg != "" {
-		return pkg
-	}
-	return fallback
 }
 
 // relativeToCwd renders dir the way the user's shell sees it from the current
@@ -421,8 +368,3 @@ func stemExt(path string) string {
 	}
 	return base
 }
-
-// sourceFile names the file the victim lives in; the generated file is named
-// after it. The victim is passed so the name follows the test, not directory
-// order, and so go-flake-hunter's own output is never picked again.
-func sourceFile(dir, victim string) string { return targetSourceFile(dir, victim) }

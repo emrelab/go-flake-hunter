@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -109,7 +110,7 @@ func sharedGlobalLine(c domain.Capsule) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	sortStrings(lines)
+	slices.Sort(lines)
 	return lines[0]
 }
 
@@ -131,14 +132,6 @@ func plain(s string) string {
 
 func isAdvisoryStatus(status domain.CapsuleStatus) bool {
 	return status == domain.StatusSuspected || status == domain.StatusProbabilistic
-}
-
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
 }
 
 // NoFlake explains an empty hunt honestly: which hypotheses ran and what each

@@ -1,16 +1,6 @@
 package gotest
 
-import (
-	"errors"
-	"os/exec"
-	"strings"
-)
-
-// asExitError reports whether err is an *exec.ExitError (a non-zero exit,
-// which for `go test` means failing tests — the normal path).
-func asExitError(err error, target **exec.ExitError) bool {
-	return errors.As(err, target)
-}
+import "strings"
 
 // firstLines returns the first n non-empty lines, joined.
 func firstLines(s string, n int) string {

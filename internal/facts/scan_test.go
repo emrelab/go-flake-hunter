@@ -434,3 +434,131 @@ func TestApplicationGlobalEvidenceMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestScanValidatesTestSignatures(t *testing.T) {
+	dir := t.TempDir()
+	write := func(root, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(dir, "app.go", `package p
+
+import "testing"
+
+type AppT = testing.T
+`)
+	write(dir, "alias_test.go", `package p
+
+type SharedT = AppT
+`)
+	write(dir, "inner_test.go", `package p
+
+import (
+	mytest "testing"
+)
+
+type S struct{}
+type T = SharedT
+type ChainedT = SharedT
+type FakeT struct{}
+type DefT mytest.T
+
+func TestValid(t *mytest.T) {}
+func TestUnnamed(*mytest.T) {}
+func TestChainedToT(t *T) {}
+func TestSharedTParam(t *SharedT) {}
+func TestChainedTParam(t *ChainedT) {}
+func TestAppTParam(t *AppT) {}
+func TestFakeStruct(t *FakeT) {}
+func TestDefinedNotAlias(t *DefT) {}
+func TestDup(t *mytest.T) {}
+func TestGeneric[X any](t *mytest.T) {}
+func (S) TestMethod(t *mytest.T) {}
+func TestWrongParam(x int) {}
+func TestTwoParams(a, b *mytest.T) {}
+func TestReturn(t *mytest.T) error { return nil }
+func TestMain(m *mytest.M) {}
+`)
+	write(dir, "outer_test.go", `package p_test
+
+import . "testing"
+
+type OuterFakeT struct{}
+
+func TestDotImport(t *T) {}
+func TestOuterInvalid(x string) {}
+func TestOuterFake(t *OuterFakeT) {}
+func TestDup(t *T) {}
+`)
+
+	f, err := facts.Scan(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := []struct{ clause, name string }{
+		{"p", "TestValid"},
+		{"p", "TestUnnamed"},
+		{"p", "TestChainedToT"},
+		{"p_test", "TestDotImport"},
+	}
+	for _, tc := range valid {
+		if !f.ValidTest(tc.clause, tc.name) {
+			t.Errorf("ValidTest(%q, %q) = false, want true", tc.clause, tc.name)
+		}
+	}
+	invalid := []struct{ clause, name string }{
+		{"p", "TestSharedTParam"},
+		{"p", "TestChainedTParam"},
+		{"p", "TestAppTParam"},
+		{"p", "TestFakeStruct"},
+		{"p", "TestDefinedNotAlias"},
+		{"p", "TestGeneric"},
+		{"p", "TestMethod"},
+		{"p", "TestWrongParam"},
+		{"p", "TestTwoParams"},
+		{"p", "TestReturn"},
+		{"p", "TestMain"},
+		{"p_test", "TestValid"}, // wrong clause
+		{"p", "TestDotImport"},  // wrong clause
+		{"p_test", "TestOuterInvalid"},
+		{"p_test", "TestOuterFake"},
+	}
+	for _, tc := range invalid {
+		if f.ValidTest(tc.clause, tc.name) {
+			t.Errorf("ValidTest(%q, %q) = true, want false", tc.clause, tc.name)
+		}
+	}
+	if !f.AmbiguousTest("TestDup") {
+		t.Error("AmbiguousTest(TestDup) = false, want true for mixed-clause duplicate")
+	}
+	if f.AmbiguousTest("TestValid") {
+		t.Error("AmbiguousTest(TestValid) = true, want false")
+	}
+
+	// Standalone *T edge cases: direct alias, fake struct T, defined T, and cycles.
+	for _, tc := range []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{"direct-alias", "package p\nimport myt \"testing\"\ntype T = myt.T\nfunc TestA(t *T) {}\n", true},
+		{"fake-struct-T", "package p\ntype T struct{}\nfunc TestA(t *T) {}\n", false},
+		{"defined-T", "package p\nimport \"testing\"\ntype T testing.T\nfunc TestA(t *T) {}\n", false},
+		{"mutual-cycle", "package p\ntype T = U\ntype U = T\nfunc TestA(t *T) {}\n", false},
+		{"self-cycle", "package p\ntype T = T\nfunc TestA(t *T) {}\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := t.TempDir()
+			write(sub, "a_test.go", tc.src)
+			got, err := facts.Scan(sub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ValidTest("p", "TestA") != tc.want {
+				t.Fatalf("ValidTest(p, TestA) = %v, want %v", !tc.want, tc.want)
+			}
+		})
+	}
+}

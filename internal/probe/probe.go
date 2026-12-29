@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -127,15 +128,15 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 			// parallel uses its own width, and repeat uses the default. A test
 			// that skips at the default width can still fail at -parallel=1
 			// (measured). Record the skip and let the other conditions speak.
-			if errorsIs(err, domain.ErrTestSkipped) {
+			if errors.Is(err, domain.ErrTestSkipped) {
 				skipped = true
 				continue
 			}
-			if errorsIs(err, domain.ErrNotReproducible) {
+			if errors.Is(err, domain.ErrNotReproducible) {
 				measured = true
 				continue
 			}
-			if errorsIs(err, domain.ErrBrokenTest) {
+			if errors.Is(err, domain.ErrBrokenTest) {
 				// "Fails in isolation" is not proof that no other class
 				// explains it: a test that needs an environment value fails
 				// alone unless that value is set (measured: an env flake read
@@ -151,7 +152,7 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 				continue
 			}
 			// Preserve an unsupported shape while trying later hypotheses.
-			if errorsIs(err, domain.ErrUnsupportedTest) {
+			if errors.Is(err, domain.ErrUnsupportedTest) {
 				refusal = err
 				continue
 			}
@@ -159,7 +160,7 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 			// verdict about the test, and it must not kill the scan: let the
 			// remaining hypotheses speak. If none confirms a witness, the scan
 			// still ends incomplete (exit 7), preserving any suspected evidence.
-			if errorsIs(err, domain.ErrIncomplete) {
+			if errors.Is(err, domain.ErrIncomplete) {
 				if cerr := ctx.Err(); cerr != nil {
 					return res, cerr
 				}
@@ -204,7 +205,7 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 }
 
 func isNotReproduced(err error) bool {
-	return err != nil && (errorsIs(err, domain.ErrNotReproduced))
+	return err != nil && errors.Is(err, domain.ErrNotReproduced)
 }
 
 // measuredStatus returns the outcome only when it was actually observed as
@@ -234,7 +235,7 @@ func runFor(ctx context.Context, r gotest.Runner, name string, spec domain.RunSp
 	if err == nil && !res.BuildFailed && res.Terminal != nil && !res.Completed(name, spec.WithDefaults().Count) {
 		err = domain.Wrap(domain.ErrIncomplete, "missing results for %s", name)
 	}
-	if err != nil && errorsIs(err, domain.ErrIncomplete) {
+	if err != nil && errors.Is(err, domain.ErrIncomplete) {
 		observed := spec
 		if res != nil && res.Spec.Timeout > 0 {
 			observed = res.Spec

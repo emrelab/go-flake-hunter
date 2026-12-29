@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"os"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
@@ -111,7 +112,7 @@ func (p Env) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.Wi
 				Runs:    1,
 			}
 			if err := p.verify(ctx, r, spec, probeSpec, tgt, verify); err != nil {
-				if errorsIs(err, domain.ErrNotReproducible) {
+				if errors.Is(err, domain.ErrNotReproducible) {
 					if unreproducible == nil {
 						unreproducible = err
 					}
