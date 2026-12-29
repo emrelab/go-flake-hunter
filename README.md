@@ -13,11 +13,13 @@
 Go 1.26 or newer (prebuilt binaries with checksums are on the [releases page](https://github.com/emrelab/go-flake-hunter/releases)):
 
 ```sh
-go install github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter@v0.5.2
+go install github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter@v0.6.0
 go-flake-hunter hunt ./...
 ```
 
-From source (`main`, unreleased `demo` command), try a real end-to-end flaky-test walkthrough in a temporary directory without touching your project:
+*(Note: `v0.6.0` is prepared on this branch and not yet tagged; until it is released, install `@v0.5.2` or build from `main`.)*
+
+From source (`main`, included in `v0.6.0`), try a real end-to-end flaky-test walkthrough in a temporary directory without touching your project:
 
 ```sh
 go build ./cmd/go-flake-hunter
@@ -52,7 +54,7 @@ go-flake-hunter replay <capsule-path> --pkg <package-dir> -n 3
 go-flake-hunter compile <capsule-path> --pkg <package-dir> --verify
 ```
 
-Capsules record environment keys, never values. The scan timeout is checked **between** runs, so an in-flight test may overshoot the wall-clock budget by up to its own run timeout. From source (`main`, unreleased), `hunt --assume-immutable-source` (experimental, requires `--fast`) reuses each package's built test binary for that single hunt; any change during the hunt — including files mutated by tests themselves — can produce stale results.
+Capsules record environment keys, never values. The scan timeout is checked **between** runs, so an in-flight test may overshoot the wall-clock budget by up to its own run timeout. In `v0.6.0` (from source until tagged), `hunt --assume-immutable-source` (experimental, requires `--fast`) reuses each package's built test binary for that single hunt; any change during the hunt — including files mutated by tests themselves — can produce stale results.
 
 ![CLI scan and regression preview](docs/go-flake-hunter-demo.gif)
 
@@ -69,7 +71,7 @@ Start a scan, inspect findings, replay with `r`, preview a regression test with 
 ## GitHub Actions
 
 ```yaml
-- uses: emrelab/go-flake-hunter@v0.5.2
+- uses: emrelab/go-flake-hunter@v0.6.0
   with:
     paths: ./...
     format: markdown
@@ -91,7 +93,7 @@ Defaults to a non-blocking report. See the [CI reproduction guide](docs/CI-REPRO
 | `doctor` | Check prerequisites and write access. |
 | `init` | Create a GitHub Actions workflow. |
 | `tui` | Open the interactive workspace. |
-| `demo` | Run a real flaky-test walkthrough in a temp directory (`main`/source). |
+| `demo` | Run a real flaky-test walkthrough in a temp directory (`v0.6.0` / source). |
 
 Run `go-flake-hunter help <command>` or see the [command and CI reference](docs/REFERENCE.md) for flags, exit codes, baselines, and limitations.
 

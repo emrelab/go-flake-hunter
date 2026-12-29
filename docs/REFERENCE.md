@@ -235,7 +235,7 @@ the same name as the repository, so the listing and the `uses:` line below
 match.
 
 ```yaml
-- uses: emrelab/go-flake-hunter@v0.5.2
+- uses: emrelab/go-flake-hunter@v0.6.0
   with:
     paths: ./...
     format: markdown

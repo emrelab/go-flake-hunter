@@ -6,7 +6,7 @@ title: Architecture
 # go-flake-hunter — Architecture
 
 **Version:** 1.1 · **Date:** November 1, 2026 · **Last synced:** December 5, 2026
-**Status:** Implemented; `v0.5.2` is the current release (prebuilt binaries for
+**Status:** Implemented; `v0.6.0` is the current release (prebuilt binaries for
 linux/darwin/windows, `SHA256SUMS`). The tag list starts at `v0.1.0`.
 
 This document describes not "what we will do" but **how we will build it**: package boundaries, types, algorithms, Go-specific traps, and task order. The product definition is not repeated here.

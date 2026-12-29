@@ -6,8 +6,91 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-29
+
+### Added
+
+- **One-command demo (`go-flake-hunter demo`)**: runs a real `hunt --fast=false`
+  and `replay -n 2` against a self-contained flaky test in an isolated temporary
+  directory without touching the caller's project, baseline, `GOENV`/`GOWORK`/
+  `GOFLAGS`, or persistent `testbin` cache.
+- **Experimental `hunt --assume-immutable-source`**: opt-in flag (default
+  `false`, requires `--fast`) that reuses each package's compiled test binary
+  within a single hunt in a private temporary directory, cleaned up on normal
+  exit or cancellation.
+- **`domain.RunBuildFailed` status**: package-level build failures are now
+  reported distinctly from `package-failed` in JSON `packages` output.
+
+### Changed
+
+- **GitHub Action and `init` default run budget aligned to `1000`** (keeping the
+  10m wall-clock limit on shared CI runners), so Demo Shop's 203 runs complete
+  cleanly instead of hitting exit 4.
+- **CI workflow streamlining**: added PR `concurrency` cancellation to `ci.yml`
+  and removed the redundant `internal/cli/...` `-count=1` repeat step. Added
+  `concurrency` and a 90m timeout to `nightly.yml`'s `self-hunt-full`.
+- **`docs-drift` matches whole phrases**: the "no release exists" check looked
+  for the fragment "cut yet", which matched the middle of the Turkish word
+  "mevcut" and failed CI on a roadmap that never mentioned releases.
+- **Action metadata matches the product**: the Marketplace description claimed
+  a 1-minimal witness unconditionally (deterministic witnesses are 1-minimal;
+  probabilistic ones are the smallest set the search found — the limitation
+  every other surface states), `format` lists `sarif`, and a SARIF document is
+  no longer pasted into the job summary as raw JSON.
+- **`CONTRIBUTING` describes the CI matrix it has**: the race suite runs on all
+  three operating systems with Go 1.26 and 1.27, not 1.27 on Linux only.
+- **README first impression**: leads with what the tool does, a two-command
+  install/run path, and a real `hunt` output snippet; pins prepared release
+  references to `v0.6.0`.
+
+### Performance
+
+- **`Compiled.Discover` seeds the `importPath` cache** from structured
+  `go test -json -list` output (Demo Shop: `go list -f` `14 → 1`).
+- **`scanner.envCache` caches `gotest.TargetEnv` (`GOFLAGS`, `GOVERSION`) per
+  module root** (Demo Shop: `go env` `17 → 4` with `--fast=true`, `16 → 3` with
+  `--fast=false`).
+- **DDMin skips redundant complement evaluations** when `len(chunks) == 2`.
+- **Opt-in `--assume-immutable-source`** (Apple M4, warm 5-run alternating
+  medians, `--budget 1000 --jobs 4 --fast=true`):
+  - Demo Shop: `7.52s → 3.23s` (**2.33×**), `go test -c` `195 → 13`, CPU
+    `50.19s → 12.89s`.
+  - 100-test parallel fixture: `26.07s → 8.79s` (**2.97×**), `go test -c`
+    `313 → 1`, CPU `58.93s → 6.56s`.
+  - Default `--fast=true` wall time is unchanged (`7.52s → 7.55s`) because
+    `go test -c` dominates.
+
 ### Fixed
 
+- **Structured test discovery (`go test -json -list`)**: distinguishes
+  `TestMain` panics/exits (`package-failed`, exit 7) from real build failures
+  (`build-failed`, exit 6), rejects truncated JSON streams as incomplete, and
+  no longer skips a valid `func TestMain(t *testing.T)`.
+- **Verification evidence preservation**: interrupted or budget-stopped
+  verifications keep measured `suspected` evidence and accurate completed-run
+  counts instead of discarding evidence or confirming incomplete runs.
+- **Runner parity (`Compiled` vs `Exec`)**: `Count > 1` panics/`os.Exit` never
+  convert earlier passing rounds into failures; non-empty `spec.Env` delegates
+  to `Exec`; unavailable binary cache safely falls back to `Exec`; `doctor`
+  warns when a regular file blocks cache creation.
+- **`GOFLAGS` `-tags` parity**: matches Go's `tagsFlag.Set` parsing (quoted
+  space-separated and comma-separated forms) and preserves literal commas across
+  `PackageFiles`, `Exec`, and `Compiled`.
+- **`facts.Scan` signature validation**: matches `cmd/go/internal/load/test.go`
+  `isTestFunc("T")` (supports valid `type T = testing.T` alias chains, rejects
+  `*SharedT`/fake/defined types, handles alias cycles safely) and flags
+  mixed-clause duplicate test names as `ErrUnsupportedTest`.
+- **Per-module `envCache` isolation**: `goEnvRoot` keys strictly on the nearest
+  `go.mod` so distinct modules under `go.work` never share cached `GOFLAGS` or
+  `GOVERSION` when `GOWORK=off` or explicit workspace paths are used.
+- **GitHub Action reliability**: handles multiline `FS_PATHS` safely under
+  Bash 3.2 `set -u` with globbing disabled, sanitizes `FS_FORMAT` report
+  extensions, emits `sarif` output only after a file is produced, and fixes the
+  Windows source-build fallback (`mkdir -p` + `.exe`).
+- **CLI and Markdown UX**: removed bogus `go test` argument placeholder from
+  `--fast` help, aligned `--debug` in top-level help, and qualified
+  cross-binary polluter names with a `witness | cross-binary` row in Markdown
+  reports.
 - **A committed capsule's reproduce command carries only paths a reader can
   use**: `hunt` rendered `repro.command` with absolute paths while
   `target.relDir` and `target.polluterRelDir` were already relative, so a
@@ -54,19 +137,6 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   `doctor .` on a directory whose tests live in subpackages reported
   "matched no test packages" and nothing else. It now suggests `./...`, which is
   the pattern that actually covers the checkout.
-
-### Changed
-
-- **`docs-drift` matches whole phrases**: the "no release exists" check looked
-  for the fragment "cut yet", which matched the middle of the Turkish word
-  "mevcut" and failed CI on a roadmap that never mentioned releases.
-- **Action metadata matches the product**: the Marketplace description claimed
-  a 1-minimal witness unconditionally (deterministic witnesses are 1-minimal;
-  probabilistic ones are the smallest set the search found — the limitation
-  every other surface states), `format` lists `sarif`, and a SARIF document is
-  no longer pasted into the job summary as raw JSON.
-- **`CONTRIBUTING` describes the CI matrix it has**: the race suite runs on all
-  three operating systems with Go 1.26 and 1.27, not 1.27 on Linux only.
 
 ## [0.5.2] — 2026-12-06
 

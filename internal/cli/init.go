@@ -20,7 +20,7 @@ const workflowPath = ".github/workflows/go-flake-hunter.yml"
 // Ordinary hunt jobs can use the published CLI. A replay workflow builds the
 // consumer's pinned module instead, so it can use a reviewed local replacement
 // before the first release supporting completed rounds.
-const huntInstall = `GOBIN="$RUNNER_TEMP/go-flake-hunter-bin" go install github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter@v0.5.2`
+const huntInstall = `GOBIN="$RUNNER_TEMP/go-flake-hunter-bin" go install github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter@v0.6.0`
 const replayInstall = `# Pin the completion-capable CLI in go.mod (a local replace is supported).
           mkdir -p "$RUNNER_TEMP/go-flake-hunter-bin"
           go build -mod=readonly -o "$RUNNER_TEMP/go-flake-hunter-bin/go-flake-hunter" github.com/emrelab/go-flake-hunter/cmd/go-flake-hunter`
