@@ -20,7 +20,7 @@ func Text(w io.Writer, c domain.Capsule) error {
 	var b strings.Builder
 
 	label := "flake found"
-	if c.Status == domain.StatusSuspected {
+	if isAdvisoryStatus(c.Status) {
 		label = "suspected flake"
 	}
 	fmt.Fprintf(&b, "\n%s: %s\n", label, v.Victim.Name)
@@ -51,9 +51,9 @@ func Text(w io.Writer, c domain.Capsule) error {
 		fmt.Fprintf(&b, "  Wilson 95%%   : %.1f%%–%.1f%%\n", ci.Lower*100, ci.Upper*100)
 	}
 	if c.Observation.Deterministic {
-		b.WriteString("  deterministic: yes\n")
+		fmt.Fprintf(&b, "  reproduced   : all %d/%d runs\n", c.Observation.Failures, c.Observation.Runs)
 	} else {
-		b.WriteString("  deterministic: no (probabilistic)\n")
+		fmt.Fprintf(&b, "  reproduced   : partial (%d/%d runs)\n", c.Observation.Failures, c.Observation.Runs)
 	}
 
 	if len(c.Evidence.ExternalDependencies) > 0 {
@@ -127,6 +127,10 @@ func plain(s string) string {
 		}
 		return r
 	}, s)
+}
+
+func isAdvisoryStatus(status domain.CapsuleStatus) bool {
+	return status == domain.StatusSuspected || status == domain.StatusProbabilistic
 }
 
 func sortStrings(s []string) {

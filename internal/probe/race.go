@@ -25,11 +25,12 @@ import (
 // A non-empty returned note is written into the report; if empty, the witness
 // was either confirmed or race is not meaningful for this class.
 func ConfirmRace(ctx context.Context, tgt Target, w *domain.Witness, r gotest.Runner) (race bool, note string, err error) {
+	ctx = domain.FreshRuns(ctx)
 	if w.CrossBinary {
 		return false, "race confirmation is not available for a cross-binary sequence", nil
 	}
 	if w.CrossClause {
-		res, e := runFor(domain.FreshRuns(ctx), r, tgt.Test.Name, domain.RunSpec{Package: tgt.Dir, RunRegex: domain.SelectionRegex(*w), Count: 1, Parallel: 1, ShuffleSeed: w.Seed, Race: true})
+		res, e := runFor(ctx, r, tgt.Test.Name, domain.RunSpec{Package: tgt.Dir, RunRegex: domain.SelectionRegex(*w), Count: 1, Parallel: 1, ShuffleSeed: w.Seed, Race: true})
 		if e != nil {
 			return false, "", e
 		}

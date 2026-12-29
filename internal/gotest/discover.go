@@ -1,8 +1,14 @@
 package gotest
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/token"
 	"strings"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
@@ -11,10 +17,9 @@ import (
 
 // Discover lists test functions in source order.
 //
-// `go test -list '.*'` prints them in file/declaration order, which is exactly
-// the baseline order the order probe needs (verified on Go 1.26.2:
-// -run alternatives do NOT reorder execution, so this is the only source of
-// truth for "what order would the package run in by default").
+// `go test -json -list '.*'` prints them in file/declaration order while
+// reporting structured build-fail vs package-level fail events, so a TestMain
+// panic/exit is never confused with a build failure or a clean empty package.
 func (e *Exec) Discover(ctx context.Context, pkgDir string) ([]domain.TestID, error) {
 	ctx, release, lerr := policy.Locked(ctx, pkgDir)
 	if lerr != nil {
@@ -25,65 +30,139 @@ func (e *Exec) Discover(ctx context.Context, pkgDir string) ([]domain.TestID, er
 	}
 	defer release()
 
-	cmd := commandContext(ctx, e.goBin(), "test", "-list", ".*", ".")
+	cmd := commandContext(ctx, e.goBin(), "test", "-json", "-list", ".*", ".")
 	cmd.Dir = pkgDir
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		// A TestMain that exits before printing the list still lets the binary
-		// report what happened; a build failure never runs the binary at all.
-		// The two are different verdicts (exit 7 "package failed" vs exit 6
-		// "does not build"), and conflating them sends the reader hunting for
-		// a compiler error that does not exist.
-		if strings.Contains(stdout.String(), "[setup failed]") || strings.Contains(stderr.String(), "[setup failed]") {
-			detail := strings.TrimSpace(stderr.String())
-			if detail == "" {
-				detail = strings.TrimSpace(stdout.String())
-			}
-			return nil, domain.Wrap(domain.ErrPackageFailed, "%s failed before listing its tests: %s",
-				pkgDir, firstLines(detail, 3))
-		}
-		// A TestMain that exits non-zero even for -test.list still lets the
-		// binary print the list first (measured: a successful suite with a
-		// non-zero TestMain exited 7/1 and the package was reported as a build
-		// failure). Build failures print diagnostics and no test names, so the
-		// list itself is the discriminator.
-		if !strings.Contains(stdout.String(), "Test") {
-			detail := strings.TrimSpace(stderr.String())
-			if detail == "" {
-				detail = strings.TrimSpace(stdout.String())
-			}
-			if detail == "" {
-				detail = err.Error()
-			}
+	runErr := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	parsed, parseErr := parseDiscoverJSON(stdout.Bytes())
+
+	if runErr != nil {
+		if parsed.buildFailed || !parsed.sawJSON {
+			detail := cmp.Or(
+				strings.TrimSpace(parsed.buildOutput),
+				strings.TrimSpace(stderr.String()),
+				strings.TrimSpace(parsed.pkgOutput),
+				runErr.Error(),
+			)
 			return nil, domain.Wrap(domain.ErrBuildFailed, "%s could not be listed: %s",
 				pkgDir, firstLines(detail, 3))
 		}
+		if parseErr != nil {
+			return nil, domain.Wrap(domain.ErrIncomplete, "%s could not parse test list: %v", pkgDir, parseErr)
+		}
+		// A TestMain that prints the test list and then exits non-zero still
+		// yields valid test names; preserve compatibility when tests were listed.
+		if len(parsed.names) == 0 {
+			detail := cmp.Or(
+				strings.TrimSpace(parsed.pkgOutput),
+				strings.TrimSpace(stderr.String()),
+				runErr.Error(),
+			)
+			return nil, domain.Wrap(domain.ErrPackageFailed, "%s failed before listing its tests: %s",
+				pkgDir, firstLines(detail, 3))
+		}
+	} else if parseErr != nil {
+		return nil, domain.Wrap(domain.ErrIncomplete, "%s could not parse test list: %v", pkgDir, parseErr)
 	}
 
-	importPath, err := e.importPath(ctx, pkgDir)
-	if err != nil {
-		return nil, err
+	if len(parsed.names) == 0 {
+		return nil, nil
 	}
 
-	var tests []domain.TestID
-	for _, line := range strings.Split(stdout.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || !strings.HasPrefix(line, "Test") {
-			continue // "ok pkg 0.1s", "? pkg [no test files]", blank
+	importPath := parsed.importPath
+	if importPath == "" {
+		var err error
+		importPath, err = e.importPath(ctx, pkgDir)
+		if err != nil {
+			return nil, err
 		}
-		if strings.ContainsAny(line, " \t") {
-			continue // "ok  \tpkg\t0.1s" and friends
-		}
-		tests = append(tests, domain.TestID{Package: importPath, Name: line})
+	}
+
+	tests := make([]domain.TestID, 0, len(parsed.names))
+	for _, name := range parsed.names {
+		tests = append(tests, domain.TestID{Package: importPath, Name: name})
 	}
 	return tests, nil
+}
+
+type discoverResult struct {
+	importPath  string
+	names       []string
+	buildFailed bool
+	sawJSON     bool
+	sawTerminal bool
+	buildOutput string
+	pkgOutput   string
+}
+
+func parseDiscoverJSON(data []byte) (discoverResult, error) {
+	var out discoverResult
+	var buildBuf, pkgBuf strings.Builder
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 0, 64*1024), maxEventLine)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev struct {
+			event
+			FailedBuild string `json:"FailedBuild"`
+		}
+		if err := json.Unmarshal(line, &ev); err != nil {
+			return out, fmt.Errorf("malformed test2json record: %w", err)
+		}
+		out.sawJSON = true
+		if ev.Package != "" && out.importPath == "" {
+			out.importPath = ev.Package
+		}
+		switch ev.Action {
+		case "build-fail":
+			out.buildFailed = true
+		case "build-output":
+			buildBuf.WriteString(ev.Output)
+		case "pass", "skip":
+			if ev.Test == "" {
+				out.sawTerminal = true
+			}
+		case "fail":
+			if ev.Test == "" {
+				out.sawTerminal = true
+			}
+			if ev.FailedBuild != "" {
+				out.buildFailed = true
+			}
+		case "output":
+			if ev.Test != "" {
+				continue
+			}
+			pkgBuf.WriteString(ev.Output)
+			trimmed := strings.TrimSpace(ev.Output)
+			if strings.HasPrefix(trimmed, "Test") && token.IsIdentifier(trimmed) {
+				out.names = append(out.names, trimmed)
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return out, fmt.Errorf("read test2json stream: %w", err)
+	}
+	if !out.sawJSON {
+		return out, errors.New("no test2json records")
+	}
+	if !out.buildFailed && !out.sawTerminal {
+		return out, errors.New("incomplete test2json stream: missing package terminal event")
+	}
+	out.buildOutput = buildBuf.String()
+	out.pkgOutput = pkgBuf.String()
+	return out, nil
 }
 
 // importPath resolves the module import path for a directory, so TestID carries

@@ -85,3 +85,12 @@ func Wrap(err error, format string, args ...any) error {
 	}
 	return fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), err)
 }
+
+// IsInterruption reports whether err represents a non-verdict interruption
+// (budget exhaustion, cancellation, deadline or incomplete run).
+func IsInterruption(err error) bool {
+	return errors.Is(err, ErrBudgetExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrIncomplete)
+}

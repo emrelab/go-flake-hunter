@@ -126,6 +126,9 @@ func (p Order) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.
 				return nil, buildFailed(tgt, alone)
 			}
 			if !alone.Passed(tgt.Test.Name) {
+				if alone.Failed(tgt.Test.Name) {
+					return nil, domain.ErrBrokenTest
+				}
 				return nil, ErrNotReproduced
 			}
 			isolatedPassed = true

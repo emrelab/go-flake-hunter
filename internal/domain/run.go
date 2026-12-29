@@ -63,6 +63,7 @@ type RunState string
 const (
 	RunPassed        RunState = "passed"
 	RunTestFailed    RunState = "test-failed"
+	RunBuildFailed   RunState = "build-failed"
 	RunPackageFailed RunState = "package-failed"
 	RunIncomplete    RunState = "incomplete"
 	RunBroken        RunState = "broken"

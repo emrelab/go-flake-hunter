@@ -706,3 +706,122 @@ func TestSlow(t *testing.T) {
 		})
 	}
 }
+
+func TestCompiledCount2CrashPreservesPassingTestAndDiagnostics(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test")
+	}
+	cases := []struct {
+		name      string
+		src       string
+		crashTest string
+		wantDiag  string
+	}{
+		{
+			name:      "panic",
+			src:       "package crash\nimport \"testing\"\nfunc TestGood(t *testing.T) {}\nfunc TestCrash(t *testing.T) { panic(\"panic-marker-xyz\") }\n",
+			crashTest: "TestCrash",
+			wantDiag:  "panic-marker-xyz",
+		},
+		{
+			name:      "os.Exit",
+			src:       "package crash\nimport (\"os\"; \"testing\")\nfunc TestGood(t *testing.T) {}\nfunc TestCrash(t *testing.T) { os.Exit(1) }\n",
+			crashTest: "TestCrash",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "go.mod"), "module crash\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dir, "crash_test.go"), tc.src)
+
+			spec := domain.RunSpec{Package: dir, Count: 2, Timeout: 60 * time.Second}
+			resC, errC := compiledFixture(t).Run(t.Context(), spec)
+			if errC != nil {
+				t.Fatalf("Compiled Run: %v", errC)
+			}
+			if !resC.Passed("TestGood") {
+				t.Errorf("TestGood status = %v, want PASS (must not be converted to FAIL)", resC.Status("TestGood"))
+			}
+			if resC.Terminal["TestGood"] != 1 {
+				t.Errorf("TestGood terminal = %d, want 1 (must not invent unstarted round 2)", resC.Terminal["TestGood"])
+			}
+			if !resC.Failed(tc.crashTest) {
+				t.Errorf("%s status = %v, want FAIL", tc.crashTest, resC.Status(tc.crashTest))
+			}
+			if resC.Terminal[tc.crashTest] != 1 {
+				t.Errorf("%s terminal = %d, want 1", tc.crashTest, resC.Terminal[tc.crashTest])
+			}
+			if tc.wantDiag != "" {
+				if !strings.Contains(resC.Outcomes[tc.crashTest].Output, tc.wantDiag) {
+					t.Errorf("%s output missing panic diagnostic %q: %q", tc.crashTest, tc.wantDiag, resC.Outcomes[tc.crashTest].Output)
+				}
+				if strings.Contains(resC.Outcomes["TestGood"].Output, tc.wantDiag) {
+					t.Errorf("TestGood output must not receive %s stderr diagnostic: %q", tc.crashTest, resC.Outcomes["TestGood"].Output)
+				}
+			}
+		})
+	}
+}
+
+func TestCompiledSpecEnvGOFLAGSParity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test")
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module envflags\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(dir, "env_test.go"), "package envflags\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\nfunc TestCrash(t *testing.T) { t.Fatal(\"should be skipped\") }\n")
+
+	spec := domain.RunSpec{Package: dir, Count: 1, Env: []string{"GOFLAGS=-skip=TestCrash"}, Timeout: 60 * time.Second}
+	slow, errSlow := (&Exec{}).Run(t.Context(), spec)
+	fast, errFast := (&Compiled{Inner: &Exec{}}).Run(t.Context(), spec)
+	if errSlow != nil || errFast != nil {
+		t.Fatalf("slow=%v fast=%v", errSlow, errFast)
+	}
+	if slow.State != fast.State || slow.Status("TestOK") != fast.Status("TestOK") || slow.Failed("TestCrash") != fast.Failed("TestCrash") {
+		t.Fatalf("parity mismatch: slow=%+v fast=%+v", slow.Outcomes, fast.Outcomes)
+	}
+}
+
+func TestCompiledFallbackWhenBinCacheUnavailable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: runs real go test")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 0500 read-only home test")
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module cachefb\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(dir, "ok_test.go"), "package cachefb\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+
+	// Preserve writable GOCACHE/GOPATH while making UserCacheDir unwritable.
+	if out, err := exec.Command("go", "env", "GOCACHE").Output(); err == nil {
+		t.Setenv("GOCACHE", strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command("go", "env", "GOPATH").Output(); err == nil {
+		t.Setenv("GOPATH", strings.TrimSpace(string(out)))
+	}
+	ro := t.TempDir()
+	if err := os.Chmod(ro, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(ro, 0o700) }()
+	t.Setenv("HOME", ro)
+	t.Setenv("XDG_CACHE_HOME", ro)
+
+	spec := domain.RunSpec{Package: dir, Count: 1, Timeout: 60 * time.Second}
+	res, err := (&Compiled{Inner: &Exec{}}).Run(t.Context(), spec)
+	if err != nil {
+		t.Fatalf("Compiled must fall back to Exec when cache dir is unavailable, got: %v", err)
+	}
+	if !res.Passed("TestOK") {
+		t.Fatalf("TestOK = %v, want PASS", res.Status("TestOK"))
+	}
+
+	// Cancellation must still be preserved (never masked by fallback).
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := (&Compiled{Inner: &Exec{}}).Run(cctx, spec); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v, want context.Canceled", err)
+	}
+}

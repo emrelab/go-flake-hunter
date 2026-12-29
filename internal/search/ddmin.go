@@ -55,6 +55,9 @@ func Minimize(ctx context.Context, candidates []domain.TestID, pred Predicate, v
 	for i := 0; i < verify; i++ {
 		ok, err := pred(domain.FreshRuns(ctx), min)
 		if err != nil {
+			if failures > 0 && domain.IsInterruption(err) {
+				return min, &VerificationError{Observation: domain.Observe(i, failures), FirstMiss: i + 1, Cause: err}
+			}
 			return nil, err
 		}
 		if ok {
@@ -102,25 +105,31 @@ func ddmin(ctx context.Context, candidates []domain.TestID, pred Predicate) ([]d
 		}
 
 		// 2) Is dropping one chunk still enough?
-		for i := range chunks {
-			comp := complement(chunks, i)
-			if len(comp) == 0 {
+		// When len(chunks) <= 2, every complement equals the other chunk
+		// already tested in step 1. Skipping it avoids redundant builds (for
+		// probabilistic predicates it trades away an accidental second try on
+		// the same half, which verification—not search—is responsible for).
+		if len(chunks) > 2 {
+			for i := range chunks {
+				comp := complement(chunks, i)
+				if len(comp) == 0 {
+					continue
+				}
+				ok, err := pred(ctx, comp)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					cur, reduced = comp, true
+					if n > 2 {
+						n--
+					}
+					break
+				}
+			}
+			if reduced {
 				continue
 			}
-			ok, err := pred(ctx, comp)
-			if err != nil {
-				return nil, err
-			}
-			if ok {
-				cur, reduced = comp, true
-				if n > 2 {
-					n--
-				}
-				break
-			}
-		}
-		if reduced {
-			continue
 		}
 
 		// 3) Neither worked: refine the granularity.
@@ -148,7 +157,13 @@ func split(xs []domain.TestID, n int) [][]domain.TestID {
 
 // complement returns every chunk except the i-th, concatenated.
 func complement(chunks [][]domain.TestID, i int) []domain.TestID {
-	var out []domain.TestID
+	total := 0
+	for j, c := range chunks {
+		if j != i {
+			total += len(c)
+		}
+	}
+	out := make([]domain.TestID, 0, total)
 	for j, c := range chunks {
 		if j == i {
 			continue
@@ -158,20 +173,24 @@ func complement(chunks [][]domain.TestID, i int) []domain.TestID {
 	return out
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // VerificationError retains observations without weakening the strict confirmation gate.
 type VerificationError struct {
 	Observation domain.Observation
 	FirstMiss   int
+	// Cause is non-nil when verification was interrupted (budget, cancellation,
+	// incomplete run) after at least one reproduction was observed.
+	Cause error
 }
 
 func (e *VerificationError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("verification interrupted after %d/%d reproduced: %v", e.Observation.Failures, e.Observation.Runs, e.Cause)
+	}
 	return fmt.Sprintf("%s: verification %d/%d failed after shrinking (%d/%d reproduced)", domain.ErrNotReproducible, e.FirstMiss, e.Observation.Runs, e.Observation.Failures, e.Observation.Runs)
 }
-func (e *VerificationError) Unwrap() error { return domain.ErrNotReproducible }
+func (e *VerificationError) Unwrap() error {
+	if e.Cause != nil {
+		return e.Cause
+	}
+	return domain.ErrNotReproducible
+}

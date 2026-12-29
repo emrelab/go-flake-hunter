@@ -2,6 +2,7 @@ package search_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -51,14 +52,14 @@ func TestMinimizeProbabilisticPredicateWithholdsMinimality(t *testing.T) {
 	ctx := context.Background()
 	input := candidates(t, "TestA", "TestB")
 
-	// The search asks four questions for two candidates: {A}, {B}, then the two
-	// complements, which are {B} and {A} again. Answer all four "no" — the way a
-	// probabilistic predicate misses a small reproduction — and tell the truth
-	// from the verification rounds on.
+	// The search asks two questions for two candidates: {A} and {B} (when
+	// len(chunks) == 2 complements are identical and skipped). Answer both "no"
+	// — the way a probabilistic predicate misses a small reproduction — and tell
+	// the truth from the verification rounds on.
 	calls := 0
 	pred := func(_ context.Context, subset []domain.TestID) (bool, error) {
 		calls++
-		if calls <= 4 {
+		if calls <= 2 {
 			return false, nil
 		}
 		return hasName(subset, "TestA"), nil
@@ -71,8 +72,8 @@ func TestMinimizeProbabilisticPredicateWithholdsMinimality(t *testing.T) {
 	if nameSet(got) != "TestA,TestB" {
 		t.Fatalf("witness = %q, want the two-element set the scripted search stops at", nameSet(got))
 	}
-	if calls != 7 {
-		t.Fatalf("predicate calls = %d, want 4 during the search and 3 verifications", calls)
+	if calls != 5 {
+		t.Fatalf("predicate calls = %d, want 2 during the search and 3 verifications", calls)
 	}
 
 	// The truth the search could not see: A alone reproduces. The published
@@ -167,5 +168,68 @@ func TestMinimizePropagatesPredicateErrors(t *testing.T) {
 	}
 	if _, err := search.Minimize(ctx, input, pred, 1); err == nil {
 		t.Fatal("a predicate error must not be swallowed")
+	}
+}
+
+func TestMinimizePreservesEvidenceWhenVerificationInterrupted(t *testing.T) {
+	causes := []struct {
+		name  string
+		cause error
+	}{
+		{"budget", domain.ErrBudgetExceeded},
+		{"canceled", context.Canceled},
+		{"incomplete", domain.ErrIncomplete},
+	}
+	for _, tc := range causes {
+		t.Run(tc.name, func(t *testing.T) {
+			input := candidates(t, "TestA")
+			verifyCalls := 0
+			pred := func(_ context.Context, _ []domain.TestID) (bool, error) {
+				verifyCalls++
+				if verifyCalls <= 2 {
+					return true, nil
+				}
+				return false, tc.cause
+			}
+			got, err := search.Minimize(context.Background(), input, pred, 3)
+			if !errors.Is(err, tc.cause) {
+				t.Fatalf("err = %v, want %v", err, tc.cause)
+			}
+			var ve *search.VerificationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("expected *VerificationError, got %T (%v)", err, err)
+			}
+			if ve.Observation.Runs != 2 || ve.Observation.Failures != 2 {
+				t.Fatalf("Observation = %+v, want 2/2", ve.Observation)
+			}
+			if len(got) != 1 || got[0].Name != "TestA" {
+				t.Fatalf("returned subset = %v, want [TestA]", got)
+			}
+		})
+	}
+}
+
+func TestMinimizeDoesNotWrapBuildOrInternalErrorAsVerificationError(t *testing.T) {
+	for _, cause := range []error{domain.ErrBuildFailed, domain.ErrInternal} {
+		input := candidates(t, "TestA")
+		calls := 0
+		pred := func(_ context.Context, _ []domain.TestID) (bool, error) {
+			calls++
+			if calls == 1 {
+				return true, nil
+			}
+			return false, cause
+		}
+		got, err := search.Minimize(context.Background(), input, pred, 3)
+		if !errors.Is(err, cause) {
+			t.Fatalf("err = %v, want %v", err, cause)
+		}
+		var ve *search.VerificationError
+		if errors.As(err, &ve) {
+			t.Fatalf("cause %v must not be wrapped as VerificationError: %v", cause, err)
+		}
+		if got != nil {
+			t.Fatalf("subset = %v, want nil on non-interruption error", got)
+		}
 	}
 }

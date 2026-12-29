@@ -265,3 +265,31 @@ func TestDoctorMissingGoAndCancellation(t *testing.T) {
 		t.Fatalf("timeout err=%v out=%s diagnostics=%s", err, out.String(), errs.String())
 	}
 }
+
+func TestDoctorWarnsWhenFileBlocksFastCache(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module doccache\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a_test.go"), []byte("package doccache\nimport \"testing\"\nfunc TestA(t *testing.T) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Block cache creation with a regular file where UserCacheDir or its child lives.
+	blockerDir := t.TempDir()
+	cacheRoot := filepath.Join(blockerDir, "cache")
+	if err := os.WriteFile(cacheRoot, []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CACHE_HOME", cacheRoot)
+	t.Setenv("HOME", cacheRoot)
+	t.Setenv("LocalAppData", cacheRoot)
+
+	var out, errs bytes.Buffer
+	code := Execute(context.Background(), []string{"doctor", dir, "--format", "json"}, IO{Stdout: &out, Stderr: &errs})
+	if code != domain.ExitOK {
+		t.Fatalf("code = %d, want 0 (fallback works)\nout=%s\nerr=%s", code, out.String(), errs.String())
+	}
+	if !strings.Contains(out.String(), `"Fast cache"`) || !strings.Contains(out.String(), `"WARN"`) {
+		t.Fatalf("expected Fast cache WARN in doctor output, got:\n%s", out.String())
+	}
+}

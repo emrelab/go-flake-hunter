@@ -65,8 +65,8 @@ func TestReplayKindPaths(t *testing.T) {
 			if code != domain.ExitOK {
 				t.Fatalf("replay code=%d %s\n%s", code, errOut, out)
 			}
-			if !strings.Contains(out, "2/2 reproduced") || !strings.Contains(out, "deterministic") {
-				t.Errorf("expected a deterministic report:\n%s", out)
+			if !strings.Contains(out, "2/2 reproduced") || !strings.Contains(out, "reproduced in all 2/2 runs") {
+				t.Errorf("expected a full reproduction report:\n%s", out)
 			}
 		})
 	}

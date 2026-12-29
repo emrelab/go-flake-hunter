@@ -69,13 +69,16 @@ func (c *Compiled) Discover(ctx context.Context, pkgDir string) ([]domain.TestID
 
 // Run executes the compiled test binary directly.
 func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunResult, error) {
-	// Two cases need the go tool itself:
+	// Three cases need the go tool itself:
 	//   - witness installs (Source != ""): the generated file must be built by
 	//     the same path as today, byte for byte.
 	//   - -race: it needs its own build (`go test -c -race`), and the search
 	//     never runs under race — this is one witness confirmation, not a hot
 	//     path, so paying the tool's planning cost here is the right trade.
-	if spec.Source != "" || spec.Race {
+	//   - spec.Env non-empty: environment overrides may affect both build and
+	//     runtime (e.g. GOFLAGS, CGO_ENABLED, GOEXPERIMENT), so Exec guarantees
+	//     full parity without impacting the hot order/repeat/parallel paths.
+	if spec.Source != "" || spec.Race || len(spec.Env) > 0 {
 		return c.Inner.Run(ctx, spec)
 	}
 	// GOFLAGS can carry test-selection flags the go command forwards to the
@@ -112,13 +115,19 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	// in place, so nothing accumulates beyond one entry per package.
 	bin, err := c.binPath(spec.Package, spec.Tags)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return c.Inner.Run(ctx, spec)
 	}
 
 	// Keep this cache entry leased from before the build through process cleanup.
 	lease, err := policy.LockFile(ctx, binLockPath(bin), true)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return c.Inner.Run(ctx, spec)
 	}
 	defer func() { _ = lease.Close() }()
 
@@ -297,20 +306,47 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 
 	// test2json limitation: it does not emit a terminal event for a test the
 	// binary never finished (panic, os.Exit, runtime.Goexit). cmd/go covers
-	// those by synthesizing a failure; this is that rule: a test that STARTED
-	// (in res.Order) and has fewer terminal events than spec.Count in a
-	// non-zero-exit run did not complete its round.
+	// those by synthesizing a failure for each started-but-unfinished test.
+	// Use actual Started vs Terminal counts so completed passing tests from
+	// earlier rounds are never turned into failures and unstarted rounds are
+	// never invented.
 	if exitCode != 0 {
+		var unfinished []string
 		for _, name := range res.Order {
-			if res.Terminal[name] < spec.Count {
+			if started := stream.started(name); started > res.Terminal[name] {
 				o := res.Outcomes[name]
 				o.Status = domain.StatusFail
 				res.Outcomes[name] = o
-				// cmd/go also synthesizes the missing terminal events; without
-				// them Completed() stays false and the probe reports the package
-				// as "incomplete" (measured: a test calling os.Exit read as an
-				// unfinished run instead of a failure).
-				res.Terminal[name] = spec.Count
+				res.Terminal[name] = started
+				unfinished = append(unfinished, name)
+			}
+		}
+		// Attach stderr panic diagnostics only when uniquely attributable to
+		// one crashing test, never to unrelated passing tests.
+		if diag := Normalize(strings.TrimSpace(stderr.String())); diag != "" {
+			var target string
+			if len(unfinished) == 1 {
+				target = unfinished[0]
+			} else if len(unfinished) == 0 && bytes.Contains(stderr.Bytes(), []byte("panic:")) {
+				var failed []string
+				for _, name := range res.Order {
+					if res.Outcomes[name].Status == domain.StatusFail {
+						failed = append(failed, name)
+					}
+				}
+				if len(failed) == 1 {
+					target = failed[0]
+				}
+			}
+			if target != "" {
+				o := res.Outcomes[target]
+				if !strings.Contains(o.Output, diag) {
+					if o.Output != "" && !strings.HasSuffix(o.Output, "\n") {
+						o.Output += "\n"
+					}
+					o.Output += diag + "\n"
+					res.Outcomes[target] = o
+				}
 			}
 		}
 	}
@@ -384,6 +420,16 @@ func retryConverter(ctx context.Context, run func() error) error {
 	}
 }
 
+// TestBinCachePath returns the compiled runner's binary cache directory path
+// without creating it.
+func TestBinCachePath() (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "go-flake-hunter", "testbin"), nil
+}
+
 // binPath returns a stable binary path in the user cache directory for the
 // given package and tags. Same (dir, tags) -> same path, so Go reuses the
 // link action. Different (dir, tags) -> different paths.
@@ -397,12 +443,11 @@ func (c *Compiled) binPath(pkgDir string, tags []string) (string, error) {
 		name += ".exe"
 	}
 	c.binDirOnce.Do(func() {
-		base, err := os.UserCacheDir()
+		root, err := TestBinCachePath()
 		if err != nil {
 			c.binDirErr = err
 			return
 		}
-		root := filepath.Join(base, "go-flake-hunter", "testbin")
 		if err := os.MkdirAll(root, 0o700); err != nil {
 			c.binDirErr = err
 			return

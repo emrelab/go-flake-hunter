@@ -103,6 +103,11 @@ func doctorCmd(ctx context.Context, args []string, out IO) error {
 		if env["CGO_ENABLED"] == "0" {
 			add("Race detector", "WARN", "CGO is disabled; --race verification needs CGO and a supported C compiler/target")
 		}
+		if cachePath, err := gotest.TestBinCachePath(); err != nil {
+			add("Fast cache", "WARN", "unavailable ("+err.Error()+"); scans will fall back to go test")
+		} else if err := checkCachePathWritable(cachePath); err != nil {
+			add("Fast cache", "WARN", cachePath+": "+err.Error()+"; scans will fall back to go test")
+		}
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		add("Git", "WARN", "not on PATH; commit provenance and --changed will be unavailable")
@@ -147,6 +152,27 @@ func joinPackageArgs(args []string) string {
 		text += quoteArg(arg)
 	}
 	return text
+}
+
+func checkCachePathWritable(path string) error {
+	cur := filepath.Clean(path)
+	for {
+		st, err := os.Stat(cur)
+		if err == nil {
+			if !st.IsDir() {
+				return fmt.Errorf("%s is not a directory", cur)
+			}
+			return writableDirectory(cur)
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return err
+		}
+		cur = parent
+	}
 }
 
 func writableDirectory(dir string) error {

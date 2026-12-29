@@ -287,6 +287,23 @@ func TestOrderRequiresAnIsolatedPassBeforeConfirmingShuffle(t *testing.T) {
 	}
 }
 
+func TestOrderReportsBrokenWhenIsolationFails(t *testing.T) {
+	tgt := probe.Target{
+		Test:  domain.TestID{Package: "p", Name: "TestVictim"},
+		Dir:   t.TempDir(),
+		Facts: facts.PkgFacts{Clause: map[string]string{"TestPolluter": "p", "TestVictim": "p"}},
+	}
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		res := gotest.Result(s, map[string]domain.Status{"TestVictim": domain.StatusFail})
+		res.Order = []string{"TestPolluter", "TestVictim"}
+		return res, nil
+	}}
+	_, err := (probe.Order{Seeds: []int64{1}}).Probe(t.Context(), tgt, fake)
+	if !errors.Is(err, domain.ErrBrokenTest) {
+		t.Fatalf("err = %v, want ErrBrokenTest", err)
+	}
+}
+
 // TestOrderStopsWhenPermutationSpaceIsExhausted verifies the early-stop when
 // all n! permutations have been observed. With 2 tests, n! = 2. The fake
 // returns the baseline order for seed=0 (baseline run) and for the first

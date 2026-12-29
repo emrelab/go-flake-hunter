@@ -122,3 +122,42 @@ func TestReportsStripTerminalControls(t *testing.T) {
 		}
 	}
 }
+
+func TestReportsObservedCountsAndLegacyProbabilistic(t *testing.T) {
+	c := sample()
+	var textBuf bytes.Buffer
+	if err := report.Text(&textBuf, c); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(textBuf.String(), "deterministic: yes") {
+		t.Errorf("text report must not claim absolute determinism:\n%s", textBuf.String())
+	}
+	if !strings.Contains(textBuf.String(), "all 5/5 runs") {
+		t.Errorf("text report missing observed count wording:\n%s", textBuf.String())
+	}
+
+	legacy := sample()
+	legacy.Status = domain.StatusProbabilistic
+	legacy.Observation = domain.Observe(3, 2)
+	textBuf.Reset()
+	if err := report.Text(&textBuf, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(textBuf.String(), "suspected flake:") || !strings.Contains(textBuf.String(), "partial (2/3 runs)") {
+		t.Errorf("legacy probabilistic text must render as suspected:\n%s", textBuf.String())
+	}
+	var mdBuf bytes.Buffer
+	if err := report.Markdown(&mdBuf, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mdBuf.String(), "### suspected flake:") {
+		t.Errorf("legacy probabilistic markdown must render as suspected:\n%s", mdBuf.String())
+	}
+	var sarifBuf bytes.Buffer
+	if err := report.SARIF(&sarifBuf, []domain.Capsule{legacy}, "0.5.2"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sarifBuf.String(), `"level": "note"`) || !strings.Contains(sarifBuf.String(), `"kind": "review"`) || !strings.Contains(sarifBuf.String(), "2/3 runs") {
+		t.Errorf("legacy probabilistic SARIF must be advisory note/review with counts:\n%s", sarifBuf.String())
+	}
+}

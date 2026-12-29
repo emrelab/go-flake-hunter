@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"path"
 	"strings"
@@ -96,13 +97,17 @@ func sarifForResult(c domain.Capsule) sarifResult {
 func sarifFlakeResult(c domain.Capsule) sarifResult {
 	v := c.Witness
 	var b strings.Builder
+	advisory := isAdvisoryStatus(c.Status)
 	b.WriteString(c.Target.Victim)
-	if c.Status == domain.StatusSuspected {
+	if advisory {
 		b.WriteString(" is suspected flaky (class: ")
 	} else {
 		b.WriteString(" is flaky (class: ")
 	}
 	b.WriteString(string(c.Kind))
+	if c.Observation.Runs > 0 {
+		fmt.Fprintf(&b, ", %d/%d runs", c.Observation.Failures, c.Observation.Runs)
+	}
 	b.WriteString(")")
 	if len(v.Polluters) > 0 {
 		b.WriteString(" · polluter: ")
@@ -127,7 +132,7 @@ func sarifFlakeResult(c domain.Capsule) sarifResult {
 		Level:   "warning",
 		Message: sarifText{b.String()},
 	}
-	if c.Status == domain.StatusSuspected {
+	if advisory {
 		r.Level = "note"
 		r.Kind = "review"
 		r.Properties = map[string]any{"status": c.Status, "observation": c.Observation}

@@ -73,14 +73,17 @@ func (p Env) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.Wi
 	}
 	baselineFailed := baselineStatus == domain.StatusFail
 
+	var unreproducible error
 	for _, key := range keys {
 		values, ok := tgt.Facts.EnvValues[key]
 		if !ok || len(values) == 0 {
 			continue
 		}
 		for _, v := range values {
-			if os.Getenv(key) == v && baselineFailed {
-				continue // already running with this value; no new information
+			// Skip only when the variable is already explicitly set to v;
+			// preserve the unset vs empty-string distinction (os.LookupEnv).
+			if cur, set := os.LookupEnv(key); set && cur == v {
+				continue
 			}
 			probeSpec := spec
 			probeSpec.Env = []string{key + "=" + v}
@@ -108,11 +111,20 @@ func (p Env) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain.Wi
 				Runs:    1,
 			}
 			if err := p.verify(ctx, r, spec, probeSpec, tgt, verify); err != nil {
+				if errorsIs(err, domain.ErrNotReproducible) {
+					if unreproducible == nil {
+						unreproducible = err
+					}
+					continue
+				}
 				return nil, err
 			}
 			w.Runs = verify
 			return w, nil
 		}
+	}
+	if unreproducible != nil {
+		return nil, unreproducible
 	}
 	return nil, ErrNotReproduced
 }
@@ -129,9 +141,15 @@ func (p Env) verify(ctx context.Context, r gotest.Runner, base, variant domain.R
 		if err != nil {
 			return err
 		}
+		if b.BuildFailed {
+			return buildFailed(tgt, b)
+		}
 		v, err := runFor(ctx, r, tgt.Test.Name, variant)
 		if err != nil {
 			return err
+		}
+		if v.BuildFailed {
+			return buildFailed(tgt, v)
 		}
 		if b.Failed(tgt.Test.Name) == v.Failed(tgt.Test.Name) {
 			return domain.Wrap(domain.ErrNotReproducible,

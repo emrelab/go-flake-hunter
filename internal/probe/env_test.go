@@ -93,6 +93,88 @@ func TestEnvRequiresDeterminism(t *testing.T) {
 	}
 }
 
+func TestEnvContinuesAfterUnreproducibleCandidate(t *testing.T) {
+	tgt := envTarget(t.TempDir())
+	tgt.Facts.EnvReads = []string{"FLAKY_KEY", "REAL_KEY"}
+	tgt.Facts.EnvValues = map[string][]string{
+		"FLAKY_KEY": {"a"},
+		"REAL_KEY":  {"b"},
+	}
+	flakyCalls := 0
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		if hasEnv(s, "FLAKY_KEY=a") {
+			flakyCalls++
+			if flakyCalls == 1 {
+				return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusPass}), nil
+			}
+			return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusFail}), nil
+		}
+		if hasEnv(s, "REAL_KEY=b") {
+			return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusPass}), nil
+		}
+		return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusFail}), nil
+	}}
+
+	w, err := probe.Env{}.Probe(context.Background(), tgt, fake)
+	if err != nil {
+		t.Fatalf("expected second candidate witness, got err=%v", err)
+	}
+	if len(w.EnvDiff) != 1 || w.EnvDiff[0] != "REAL_KEY" {
+		t.Fatalf("EnvDiff = %v, want [REAL_KEY]", w.EnvDiff)
+	}
+}
+
+func TestEnvVerifyPropagatesBuildFailure(t *testing.T) {
+	tgt := envTarget(t.TempDir())
+	calls := 0
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		calls++
+		if calls == 1 {
+			return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusFail}), nil
+		}
+		if calls == 2 && hasEnv(s, "FIXTURE_MODE=ci") {
+			return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusPass}), nil
+		}
+		return &domain.RunResult{Spec: s, BuildFailed: true, BuildOutput: "compile error"}, nil
+	}}
+
+	_, err := probe.Env{}.Probe(context.Background(), tgt, fake)
+	if !errors.Is(err, domain.ErrBuildFailed) {
+		t.Fatalf("err = %v, want ErrBuildFailed", err)
+	}
+}
+
+func TestEnvLookupDistinguishesUnsetFromEmpty(t *testing.T) {
+	t.Setenv("GFH_ALREADY_SET", "same")
+	tgt := envTarget(t.TempDir())
+	tgt.Facts.EnvReads = []string{"GFH_ALREADY_SET", "GFH_UNSET_EMPTY"}
+	tgt.Facts.EnvValues = map[string][]string{
+		"GFH_ALREADY_SET": {"same"},
+		"GFH_UNSET_EMPTY": {""},
+	}
+	var triedAlreadySet, triedEmpty bool
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		if hasEnv(s, "GFH_ALREADY_SET=same") {
+			triedAlreadySet = true
+		}
+		if hasEnv(s, "GFH_UNSET_EMPTY=") {
+			triedEmpty = true
+		}
+		return gotest.Result(s, map[string]domain.Status{"TestNeedsEnv": domain.StatusPass}), nil
+	}}
+
+	_, err := probe.Env{}.Probe(context.Background(), tgt, fake)
+	if !errors.Is(err, domain.ErrNotReproduced) {
+		t.Fatalf("err = %v, want ErrNotReproduced", err)
+	}
+	if triedAlreadySet {
+		t.Error("redundant run for already-set env value GFH_ALREADY_SET=same")
+	}
+	if !triedEmpty {
+		t.Error("unset env variable must still test explicit empty string value")
+	}
+}
+
 func hasEnv(s domain.RunSpec, want string) bool {
 	for _, e := range s.Env {
 		if e == want {

@@ -132,3 +132,20 @@ func TestParallelWitnessCarriesNoRaceFlag(t *testing.T) {
 		t.Error("the search witness must not carry a race label: the evidence is not produced yet")
 	}
 }
+
+func TestConfirmRaceBypassesCache(t *testing.T) {
+	tgt := probe.Target{Test: victim(), Dir: t.TempDir()}
+	w := &domain.Witness{Kind: domain.KindRepeat, Victim: victim(), Flags: domain.Flags{Count: 5}}
+	fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+		return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusPass}), nil
+	}}
+	cached := gotest.NewCache(fake, 0)
+	for i := 0; i < 2; i++ {
+		if _, _, err := probe.ConfirmRace(context.Background(), tgt, w, cached); err != nil {
+			t.Fatalf("call %d: %v", i+1, err)
+		}
+	}
+	if fake.CallCount() != 2 {
+		t.Fatalf("CallCount = %d, want 2 (ConfirmRace must bypass result cache)", fake.CallCount())
+	}
+}

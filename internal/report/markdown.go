@@ -27,7 +27,7 @@ func Markdown(w io.Writer, c domain.Capsule) error {
 		title = fmt.Sprintf("%s (%s)", title, c.Status)
 	}
 	label := "flake"
-	if c.Status == domain.StatusSuspected {
+	if isAdvisoryStatus(c.Status) {
 		label = "suspected flake"
 	}
 	fmt.Fprintf(&b, "### %s: %s\n\n", label, title)

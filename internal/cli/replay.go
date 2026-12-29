@@ -239,7 +239,7 @@ func replayCmd(ctx context.Context, args []string, out IO) error {
 	_, _ = fmt.Fprintf(out.Stdout, "rounds : %d/%d completed\n", completed, n)
 	switch {
 	case failed == n && n > 0:
-		_, _ = fmt.Fprintln(out.Stdout, "result : deterministic")
+		_, _ = fmt.Fprintf(out.Stdout, "result : reproduced in all %d/%d runs\n", failed, n)
 		return nil
 	case failed == 0:
 		if c.Kind == domain.KindEnv {
@@ -502,7 +502,7 @@ func replayCross(ctx context.Context, c domain.Capsule, pkgArg string, n int, po
 	}
 	_, _ = fmt.Fprintf(out.Stdout, "rounds   : %d/%d completed\n", completed, n)
 	if failed == n && n > 0 {
-		_, _ = fmt.Fprintln(out.Stdout, "result   : deterministic")
+		_, _ = fmt.Fprintf(out.Stdout, "result   : reproduced in all %d/%d runs\n", failed, n)
 		return nil
 	}
 	if failed == 0 {

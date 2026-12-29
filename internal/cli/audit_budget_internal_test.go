@@ -5,7 +5,29 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/emrelab/go-flake-hunter/internal/domain"
+	"github.com/emrelab/go-flake-hunter/internal/facts"
 )
+
+func TestBuildCapsuleSyncsWitnessRunsWithInterruptedVerification(t *testing.T) {
+	obs := domain.Observe(2, 2)
+	w := &domain.Witness{
+		Kind:         domain.KindOrder,
+		Victim:       domain.TestID{Package: "example.com/p", Name: "TestV"},
+		Polluters:    []domain.TestID{{Package: "example.com/p", Name: "TestP"}},
+		Runs:         3,
+		Verification: &obs,
+	}
+	c := buildCapsule(w, ".", repoState{Module: "example.com/p", Commit: "abc1234"}, facts.PkgFacts{}, ".", "")
+	if c.Status != domain.StatusSuspected {
+		t.Fatalf("status = %q, want suspected", c.Status)
+	}
+	if c.Witness.Runs != 2 || c.Witness.Verification.Runs != 2 || c.Observation.Runs != 2 {
+		t.Fatalf("runs mismatch: witness.runs=%d verification.runs=%d observation.runs=%d (want all 2)",
+			c.Witness.Runs, c.Witness.Verification.Runs, c.Observation.Runs)
+	}
+}
 
 // B12: the wall-clock budget is checked between runs, so one in-flight run may
 // overshoot it. Both surfaces a user reads — the flag help and the README —

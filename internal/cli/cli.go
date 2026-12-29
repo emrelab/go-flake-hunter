@@ -189,7 +189,7 @@ func trimCause(s string) string {
 	for _, cause := range []error{
 		domain.ErrNotReproduced, domain.ErrNotReproducible, domain.ErrUnsupportedTest,
 		domain.ErrBudgetExceeded, domain.ErrBuildFailed, domain.ErrUsage,
-		domain.ErrFlakeFound, domain.ErrInternal,
+		domain.ErrFlakeFound, domain.ErrInternal, domain.ErrIncomplete,
 	} {
 		s = strings.TrimSuffix(s, ": "+cause.Error())
 	}

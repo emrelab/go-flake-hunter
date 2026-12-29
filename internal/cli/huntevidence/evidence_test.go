@@ -172,7 +172,7 @@ func TestHuntCrossBinaryEndToEnd(t *testing.T) {
 	if code != domain.ExitOK {
 		t.Fatalf("replay code=%d\n%s\n%s", code, out, errOut)
 	}
-	if !strings.Contains(out, "deterministic") || !strings.Contains(out, "3/3") {
+	if !strings.Contains(out, "reproduced in all 3/3 runs") || !strings.Contains(out, "3/3") {
 		t.Errorf("replay output:\n%s", out)
 	}
 	if !strings.Contains(out, "rounds   : 3/3 completed") {

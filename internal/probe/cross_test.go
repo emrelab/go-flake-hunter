@@ -211,3 +211,32 @@ func TestOrderCrossRefusesDirtyStart(t *testing.T) {
 		t.Fatalf("dirty start produced a witness: w=%+v err=%v", w, err)
 	}
 }
+
+func TestOrderCrossPreservesDiscoverErrors(t *testing.T) {
+	for _, want := range []error{context.Canceled, domain.ErrPackageFailed, domain.ErrIncomplete, domain.ErrBuildFailed} {
+		fake := &gotest.Fake{
+			DiscoverFn: func(string) ([]domain.TestID, error) { return nil, want },
+		}
+		_, err := probe.OrderCross{PolluterDir: crossPolluterDir}.Probe(context.Background(), crossTarget(), fake)
+		if !errors.Is(err, want) {
+			t.Errorf("Discover(%v) returned %v, want %v", want, err, want)
+		}
+	}
+}
+
+func TestOrderCrossDistinguishesSkip(t *testing.T) {
+	fake := &gotest.Fake{
+		DiscoverFn: func(string) ([]domain.TestID, error) {
+			return []domain.TestID{{Package: "m/p", Name: "TestP"}}, nil
+		},
+		RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+			res := gotest.Result(s, map[string]domain.Status{"TestVictim": domain.StatusSkip})
+			res.Terminal = map[string]int{"TestVictim": 1}
+			return res, nil
+		},
+	}
+	_, err := probe.OrderCross{PolluterDir: crossPolluterDir}.Probe(context.Background(), crossTarget(), fake)
+	if !errors.Is(err, domain.ErrTestSkipped) {
+		t.Fatalf("err = %v, want ErrTestSkipped", err)
+	}
+}

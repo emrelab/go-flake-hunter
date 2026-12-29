@@ -9,7 +9,7 @@ flake found: TestVictim
   polluter     : TestPolluter
   run          : 3/3 failed
   Wilson 95%   : 43.9%–100.0%
-  deterministic: yes
+  reproduced   : all 3/3 runs
   evidence     : TestPolluter writes, TestVictim reads: seeded
 
   reproduce:
@@ -145,9 +145,10 @@ note — evidence is never invented.
   "runs": 42, "maxRuns": 1000, "packages": [] }
 ```
 
-Package-level failures, incomplete runs, and broken tests appear in `packages`;
-they do not stop the scan, so the same document also carries every finding from
-the packages that did run.
+Package-level failures, incomplete runs, and broken tests appear in `packages`
+without stopping the rest of the scan, so the same document also carries every
+finding from the packages that did run. Build failures also appear in `packages`
+and stop the scan with exit 6.
 Partial capsules carry `"conclusion": "inconclusive"` in reports.
 
 `go-flake-hunter init --replay-capsule .go-flake-hunter/gfh_ID.json` adds a regression

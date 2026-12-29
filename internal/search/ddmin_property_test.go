@@ -170,6 +170,43 @@ func TestMinimizeWitnessIsOneWiseMinimal(t *testing.T) {
 	}
 }
 
+func TestMinimizeNonMonotonicAndOddSizes(t *testing.T) {
+	ctx := context.Background()
+	// Non-monotonic cleaner predicate: Test01 pollutes, Test02 cleans, unless Test03 re-triggers.
+	cleaner := func(_ context.Context, s []domain.TestID) (bool, error) {
+		var p, c, r bool
+		for _, id := range s {
+			switch id.Name {
+			case "Test01":
+				p = true
+			case "Test02":
+				c = true
+			case "Test03":
+				r = true
+			}
+		}
+		return (p && !c) || (p && c && r), nil
+	}
+	for _, n := range []int{5, 9} {
+		input := ids(n)
+		got, err := search.Minimize(ctx, input, cleaner, 2)
+		if err != nil {
+			t.Fatalf("n=%d: %v", n, err)
+		}
+		if len(got) != 1 || got[0].Name != "Test01" {
+			t.Fatalf("n=%d: got %v, want [Test01]", n, namesOf(got))
+		}
+		// Order preservation on odd-sized necessary pair.
+		pair, err := search.Minimize(ctx, input, hasAll("Test02", "Test04"), 2)
+		if err != nil {
+			t.Fatalf("n=%d pair: %v", n, err)
+		}
+		if strings.Join(namesOf(pair), ",") != "Test02,Test04" {
+			t.Fatalf("n=%d pair = %v, want [Test02 Test04]", n, namesOf(pair))
+		}
+	}
+}
+
 func namesOf(xs []domain.TestID) []string {
 	out := make([]string, len(xs))
 	for i, x := range xs {

@@ -61,7 +61,7 @@ func (p OrderCross) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*do
 
 	cands, err := r.Discover(ctx, p.PolluterDir)
 	if err != nil {
-		return nil, domain.Wrap(domain.ErrBuildFailed, "polluter package %s could not be listed", p.PolluterDir)
+		return nil, err
 	}
 	if p.PolluterDir == tgt.Dir {
 		// Same directory: the victim cannot pollute itself. A different
@@ -90,6 +90,9 @@ func (p OrderCross) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*do
 		return nil, buildFailed(tgt, base)
 	}
 	if !base.Passed(tgt.Test.Name) {
+		if skippedResult(base, tgt.Test.Name, 1) {
+			return nil, domain.Wrap(domain.ErrTestSkipped, "%s skipped in the isolated control run", tgt.Test.Name)
+		}
 		return nil, ErrNotReproduced
 	}
 

@@ -2,6 +2,8 @@ package probe
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
 	"github.com/emrelab/go-flake-hunter/internal/facts"
@@ -85,10 +87,11 @@ type Attempt struct {
 // Run applies probes in order and returns the first verified witness.
 func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*Result, error) {
 	res := &Result{}
-	var refusal error // a probe that found the shape but cannot express it (#6)
-	var broken error  // a probe observed the victim failing alone
-	var skipped bool  // a probe measured a SKIP under its own run conditions
-	var measured bool // a probe ran the test and ruled its class out
+	var refusal error   // a probe that found the shape but cannot express it (#6)
+	var broken error    // a probe observed the victim failing alone
+	var undecided error // a probe's own run did not finish; not proof of a clean package
+	var skipped bool    // a probe measured a SKIP under its own run conditions
+	var measured bool   // a probe ran the test and ruled its class out
 	for _, p := range r.probes {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -128,7 +131,8 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 				skipped = true
 				continue
 			}
-			if w != nil && w.Verification != nil && errorsIs(err, domain.ErrNotReproducible) {
+			if errorsIs(err, domain.ErrNotReproducible) {
+				measured = true
 				continue
 			}
 			if errorsIs(err, domain.ErrBrokenTest) {
@@ -151,6 +155,19 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 				refusal = err
 				continue
 			}
+			// A probe-local run that timed out or lost its result is not a
+			// verdict about the test, and it must not kill the scan: let the
+			// remaining hypotheses speak. If none confirms a witness, the scan
+			// still ends incomplete (exit 7), preserving any suspected evidence.
+			if errorsIs(err, domain.ErrIncomplete) {
+				if cerr := ctx.Err(); cerr != nil {
+					return res, cerr
+				}
+				if undecided == nil {
+					undecided = domain.Wrap(err, "%s probe could not finish", p.Name())
+				}
+				continue
+			}
 			return res, err // real failure (build error, budget, ctx) stops the hunt
 		}
 		if w == nil {
@@ -158,6 +175,12 @@ func (r *Registry) Run(ctx context.Context, tgt Target, runner gotest.Runner) (*
 		}
 		res.Witness = w
 		return res, nil
+	}
+	if undecided != nil {
+		// No hypothesis confirmed the test, and at least one could not finish.
+		// Never hide an incomplete scan behind exit 0; any suspected witness
+		// stays attached to res so the caller can preserve it.
+		return res, undecided
 	}
 	if res.Suspected != nil {
 		return res, domain.ErrNotReproducible
@@ -211,5 +234,33 @@ func runFor(ctx context.Context, r gotest.Runner, name string, spec domain.RunSp
 	if err == nil && !res.BuildFailed && res.Terminal != nil && !res.Completed(name, spec.WithDefaults().Count) {
 		err = domain.Wrap(domain.ErrIncomplete, "missing results for %s", name)
 	}
+	if err != nil && errorsIs(err, domain.ErrIncomplete) {
+		observed := spec
+		if res != nil && res.Spec.Timeout > 0 {
+			observed = res.Spec
+		}
+		err = domain.Wrap(err, "%s", describeRun(observed))
+	}
 	return res, err
+}
+
+func describeRun(spec domain.RunSpec) string {
+	spec = spec.WithDefaults()
+	var b strings.Builder
+	if spec.RunRegex == "" {
+		b.WriteString("whole package")
+	} else {
+		b.WriteString("test selection " + spec.RunRegex)
+	}
+	if spec.Parallel > 0 {
+		fmt.Fprintf(&b, " at parallel %d", spec.Parallel)
+	}
+	if spec.ShuffleSeed != 0 {
+		fmt.Fprintf(&b, ", shuffle seed %d", spec.ShuffleSeed)
+	}
+	if spec.Count > 1 {
+		fmt.Fprintf(&b, ", count %d", spec.Count)
+	}
+	fmt.Fprintf(&b, ", timeout %s", spec.Timeout)
+	return b.String()
 }

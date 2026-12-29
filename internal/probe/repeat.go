@@ -91,30 +91,61 @@ func (p Repeat) Probe(ctx context.Context, tgt Target, r gotest.Runner) (*domain
 		return nil, domain.Wrap(domain.ErrNotReproduced, "%s skipped in the single-run baseline", tgt.Test.Name)
 	}
 
-	// Confirm determinism: a single failing round can be noise.
-	again, err := runFor(domain.FreshRuns(ctx), r, tgt.Test.Name, domain.RunSpec{
-		Package:  tgt.Dir,
-		RunRegex: regex,
-		Count:    count,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if again.BuildFailed {
-		return nil, buildFailed(tgt, again)
-	}
-	if !again.Failed(tgt.Test.Name) {
-		if !again.Passed(tgt.Test.Name) {
-			return nil, domain.Wrap(domain.ErrNotReproducible, "%s skipped on the second -count=%d run", tgt.Test.Name, count)
+	// Confirm determinism with two independent post-discovery verification runs.
+	// Discovery itself is conditioned on failing and must not be counted as one
+	// of the verification trials. Only measured PASS/FAIL rounds count toward
+	// Observation.Runs; SKIP is absence of measurement, never a pass.
+	const verifyRounds = 2
+	verifyCtx := domain.FreshRuns(ctx)
+	measured, failures, skipped := 0, 0, 0
+	for i := 0; i < verifyRounds; i++ {
+		again, err := runFor(verifyCtx, r, tgt.Test.Name, domain.RunSpec{
+			Package:  tgt.Dir,
+			RunRegex: regex,
+			Count:    count,
+		})
+		if err != nil {
+			if failures > 0 && domain.IsInterruption(err) {
+				return repeatWitness(tgt, count, measured, failures, true), err
+			}
+			return nil, err
 		}
-		return nil, domain.Wrap(domain.ErrNotReproducible, "%s did not fail on the second -count=%d run", tgt.Test.Name, count)
+		if again.BuildFailed {
+			return nil, buildFailed(tgt, again)
+		}
+		switch st, ok := measuredStatus(again, tgt.Test.Name); {
+		case ok && st == domain.StatusFail:
+			measured++
+			failures++
+		case ok:
+			measured++
+		default:
+			skipped++
+		}
 	}
+	if measured == verifyRounds && failures == verifyRounds {
+		return repeatWitness(tgt, count, verifyRounds, verifyRounds, false), nil
+	}
+	if failures > 0 {
+		return repeatWitness(tgt, count, measured, failures, true),
+			domain.Wrap(domain.ErrNotReproducible, "%s reproduced in %d/%d measured verification -count=%d runs", tgt.Test.Name, failures, measured, count)
+	}
+	if measured == 0 && skipped > 0 {
+		return nil, domain.Wrap(domain.ErrNotReproducible, "%s skipped on verification -count=%d runs", tgt.Test.Name, count)
+	}
+	return nil, domain.Wrap(domain.ErrNotReproducible, "%s did not fail on verification -count=%d runs", tgt.Test.Name, count)
+}
 
-	return &domain.Witness{
-		Kind:      domain.KindRepeat,
-		Victim:    tgt.Test,
-		Polluters: nil, // single test: no polluter
-		Flags:     domain.Flags{Count: count},
-		Runs:      2,
-	}, nil
+func repeatWitness(tgt Target, count, runs, failures int, suspected bool) *domain.Witness {
+	w := &domain.Witness{
+		Kind:   domain.KindRepeat,
+		Victim: tgt.Test,
+		Flags:  domain.Flags{Count: count},
+		Runs:   runs,
+	}
+	if suspected {
+		obs := domain.Observe(runs, failures)
+		w.Verification = &obs
+	}
+	return w
 }

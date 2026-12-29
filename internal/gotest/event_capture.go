@@ -54,3 +54,10 @@ func (c *eventCapture) finish(spec domain.RunSpec, exitCode int, elapsed time.Du
 	}
 	return c.stream.finish(spec, exitCode, elapsed, timedOut)
 }
+
+func (c *eventCapture) started(name string) int {
+	if c.stream == nil {
+		return 0
+	}
+	return c.stream.started[name]
+}

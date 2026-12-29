@@ -481,6 +481,19 @@ func (s *scanner) polluterRel() string {
 	return s.relDir(s.o.polluterDir)
 }
 
+// recordPackageError records a package-scoped discovery/build failure in
+// s.results so JSON reports name the failed package without duplicating it.
+func (s *scanner) recordPackageError(pkg, test string, err error) {
+	switch {
+	case errors.Is(err, domain.ErrPackageFailed):
+		s.results = append(s.results, domain.PackageResult{Package: pkg, Test: test, Status: domain.RunPackageFailed})
+	case errors.Is(err, domain.ErrBuildFailed):
+		s.results = append(s.results, domain.PackageResult{Package: pkg, Test: test, Status: domain.RunBuildFailed})
+	case errors.Is(err, domain.ErrIncomplete):
+		s.results = append(s.results, domain.PackageResult{Package: pkg, Test: test, Status: domain.RunIncomplete})
+	}
+}
+
 // pkg scans one package directory.
 func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 	dir, err := filepath.Abs(pkgArg)
@@ -516,6 +529,7 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 	tests, err := s.runner.Discover(lockCtx, dir)
 	unlock()
 	if err != nil {
+		s.recordPackageError(relDir, "", err)
 		return err
 	}
 	if s.only != "" {
@@ -532,6 +546,7 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 	s.progress.update(relDir, "analyzing source")
 	files, err := gotest.PackageFiles(ctx, dir, tags)
 	if err != nil {
+		s.recordPackageError(relDir, "", err)
 		return err
 	}
 	pkgFacts, err := facts.Scan(dir, files)
@@ -560,11 +575,16 @@ func (s *scanner) pkg(ctx context.Context, pkgArg string) error {
 			}
 			_, _ = fmt.Fprintf(writer, "%s:%s: broken (fails in isolation)\n", t.Package, t.Name)
 			continue
-		case errors.Is(err, domain.ErrPackageFailed):
-			s.results = append(s.results, domain.PackageResult{Package: t.Package, Test: t.Name, Status: domain.RunPackageFailed})
-			return err
 		case errors.Is(err, domain.ErrIncomplete):
-			s.results = append(s.results, domain.PackageResult{Package: t.Package, Test: t.Name, Status: domain.RunIncomplete})
+			s.recordPackageError(t.Package, t.Name, err)
+			if res != nil && res.Suspected != nil {
+				res.Witness = res.Suspected
+				stopCause = err
+				break
+			}
+			return err
+		case errors.Is(err, domain.ErrPackageFailed), errors.Is(err, domain.ErrBuildFailed):
+			s.recordPackageError(t.Package, t.Name, err)
 			return err
 		case errors.Is(err, domain.ErrNotReproducible) && res != nil && res.Suspected != nil:
 			res.Witness = res.Suspected
@@ -1096,6 +1116,7 @@ func buildCapsule(w *domain.Witness, dir string, st repoState, f facts.PkgFacts,
 	if w.Verification != nil {
 		c.Status = domain.StatusSuspected
 		c.Observation = *w.Verification
+		c.Witness.Runs = w.Verification.Runs
 	}
 	c.Witness.Steps = stepsFor(w)
 	c.ID = capsule.ID(c.Witness, st.Module, st.Commit)

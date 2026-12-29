@@ -3,6 +3,7 @@ package probe_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/emrelab/go-flake-hunter/internal/domain"
@@ -36,10 +37,10 @@ func TestRepeatFindsAccumulation(t *testing.T) {
 	if w.Runs != 2 {
 		t.Errorf("Runs = %d, verification means 2 runs", w.Runs)
 	}
-	// Three runs: repeat (-count=10), baseline (broken?), verification repeat.
+	// Four runs: repeat (-count=10) discovery, baseline (broken?), two fresh verification repeats.
 	// Repeat first: a clean test is eliminated with one run, a 4x difference in real packages.
-	if fake.CallCount() != 3 {
-		t.Errorf("CallCount = %d, want 3", fake.CallCount())
+	if fake.CallCount() != 4 {
+		t.Errorf("CallCount = %d, want 4", fake.CallCount())
 	}
 	if fake.Runs()[0].Count != 10 {
 		t.Errorf("the first run should be -count=10, got %d", fake.Runs()[0].Count)
@@ -97,6 +98,112 @@ func TestRepeatRequiresDeterminism(t *testing.T) {
 	_, err := probe.Repeat{}.Probe(context.Background(), tgt, fake)
 	if !errors.Is(err, domain.ErrNotReproducible) {
 		t.Fatalf("expected ErrNotReproducible, got %v", err)
+	}
+}
+
+func TestRepeatIndependentVerificationAndInterruption(t *testing.T) {
+	t.Run("partial 1/2 verification is suspected not confirmed", func(t *testing.T) {
+		tgt := probe.Target{Test: victim(), Dir: "dir"}
+		repCalls := 0
+		fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+			if s.Count == 1 {
+				return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusPass}), nil
+			}
+			repCalls++
+			// Call 1 = discovery (fail), call 2 = verify 1 (fail), call 3 = verify 2 (pass)
+			if repCalls <= 2 {
+				return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusFail}), nil
+			}
+			return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusPass}), nil
+		}}
+		w, err := probe.Repeat{Count: 5}.Probe(context.Background(), tgt, fake)
+		if !errors.Is(err, domain.ErrNotReproducible) {
+			t.Fatalf("err = %v, want ErrNotReproducible", err)
+		}
+		if w == nil || w.Verification == nil || w.Verification.Runs != 2 || w.Verification.Failures != 1 {
+			t.Fatalf("want suspected 1/2 witness, got %+v", w)
+		}
+		if fake.CallCount() != 4 {
+			t.Fatalf("CallCount = %d, want 4 (discovery + isolation + 2 verifications)", fake.CallCount())
+		}
+	})
+
+	t.Run("interrupted after 1/1 verification preserves suspected and error", func(t *testing.T) {
+		tgt := probe.Target{Test: victim(), Dir: "dir"}
+		repCalls := 0
+		fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+			if s.Count == 1 {
+				return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusPass}), nil
+			}
+			repCalls++
+			if repCalls <= 2 {
+				return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusFail}), nil
+			}
+			return nil, domain.ErrBudgetExceeded
+		}}
+		w, err := probe.Repeat{Count: 5}.Probe(context.Background(), tgt, fake)
+		if !errors.Is(err, domain.ErrBudgetExceeded) {
+			t.Fatalf("err = %v, want ErrBudgetExceeded", err)
+		}
+		if w == nil || w.Verification == nil || w.Verification.Runs != 1 || w.Verification.Failures != 1 {
+			t.Fatalf("want suspected 1/1 witness on interruption, got %+v", w)
+		}
+	})
+}
+
+func TestRepeatVerificationSkipMatrix(t *testing.T) {
+	cases := []struct {
+		name          string
+		verify        [2]domain.Status
+		wantConfirmed bool
+		wantRuns      int
+		wantFailures  int
+		wantErrSub    string
+	}{
+		{"FAIL+FAIL", [2]domain.Status{domain.StatusFail, domain.StatusFail}, true, 2, 2, ""},
+		{"FAIL+PASS", [2]domain.Status{domain.StatusFail, domain.StatusPass}, false, 2, 1, "1/2"},
+		{"PASS+FAIL", [2]domain.Status{domain.StatusPass, domain.StatusFail}, false, 2, 1, "1/2"},
+		{"SKIP+FAIL", [2]domain.Status{domain.StatusSkip, domain.StatusFail}, false, 1, 1, "1/1"},
+		{"FAIL+SKIP", [2]domain.Status{domain.StatusFail, domain.StatusSkip}, false, 1, 1, "1/1"},
+		{"SKIP+SKIP", [2]domain.Status{domain.StatusSkip, domain.StatusSkip}, false, 0, 0, "skipped"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tgt := probe.Target{Test: victim(), Dir: "dir"}
+			repCalls := 0
+			fake := &gotest.Fake{RunFn: func(s domain.RunSpec) (*domain.RunResult, error) {
+				if s.Count == 1 {
+					return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusPass}), nil
+				}
+				repCalls++
+				if repCalls == 1 {
+					return gotest.Result(s, map[string]domain.Status{"TestA": domain.StatusFail}), nil
+				}
+				return gotest.Result(s, map[string]domain.Status{"TestA": tc.verify[repCalls-2]}), nil
+			}}
+			w, err := probe.Repeat{Count: 5}.Probe(context.Background(), tgt, fake)
+			if tc.wantConfirmed {
+				if err != nil || w == nil || w.Verification != nil || w.Runs != tc.wantRuns {
+					t.Fatalf("want confirmed %d/%d, got w=%+v err=%v", tc.wantFailures, tc.wantRuns, w, err)
+				}
+				return
+			}
+			if !errors.Is(err, domain.ErrNotReproducible) {
+				t.Fatalf("err = %v, want ErrNotReproducible", err)
+			}
+			if tc.wantErrSub != "" && !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Errorf("err %q missing %q", err.Error(), tc.wantErrSub)
+			}
+			if tc.wantFailures == 0 {
+				if w != nil {
+					t.Fatalf("want nil witness, got %+v", w)
+				}
+				return
+			}
+			if w == nil || w.Verification == nil || w.Verification.Runs != tc.wantRuns || w.Verification.Failures != tc.wantFailures || w.Runs != tc.wantRuns {
+				t.Fatalf("want suspected %d/%d, got %+v", tc.wantFailures, tc.wantRuns, w)
+			}
+		})
 	}
 }
 
