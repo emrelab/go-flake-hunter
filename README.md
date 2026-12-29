@@ -75,7 +75,7 @@ Run `go-flake-hunter help <command>` for options. The [command and CI reference]
   with:
     paths: ./...
     format: markdown
-    budget: "200"
+    budget: "1000"
     # fail-on-flake: "true"
 ```
 

@@ -239,16 +239,14 @@ match.
   with:
     paths: ./...
     format: markdown
-    budget: "200"
+    budget: "1000"
     # fail-on-flake: "true"   # if you want the gate
 ```
 
-**Budget defaults differ by surface, on purpose.** Local `hunt` starts at 1000
-runs / 5m — a laptop can afford the coverage of `./...`; the Action and the
-`go-flake-hunter init` scaffold start at 200 runs / 10m, because a shared runner's
-wall clock is the scarce resource and ten minutes is what a job can spend on one
-hunt before it looks hung. Pass `budget:`/`--budget` and `timeout:`/`--timeout`
-when you want the same shape on both.
+**Run budget defaults match across surfaces (1000 runs).** Local `hunt` caps
+wall time at 5m; the Action and `go-flake-hunter init` scaffold use 10m because
+shared CI runners are slower than laptops. Pass `budget:`/`--budget` and
+`timeout:`/`--timeout` to override either surface.
 
 The action prefers the prebuilt binary of its own tag (verified against
 `SHA256SUMS`) and falls back to building its own source from

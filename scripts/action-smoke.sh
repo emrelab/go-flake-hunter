@@ -380,6 +380,52 @@ for FS_FAIL in false true; do
   fi
 done
 
+echo "== invalid format does not leak sarif output or traverse path =="
+FS_FORMAT="../bad" FS_SARIF=true FS_FAIL=false
+: > "$GITHUB_OUTPUT"
+bad_fmt_log="$SCRATCH/bad-format.log"
+( cd "$clean" && run_hunt_step ) >/dev/null 2>"$bad_fmt_log"; bad_status=$?
+if [ "$bad_status" != "2" ] || grep -q '^sarif=' "$GITHUB_OUTPUT"; then
+  echo "FAIL: invalid format exited $bad_status with outputs: $(cat "$GITHUB_OUTPUT")"
+  fail=1
+fi
+FS_FORMAT=markdown FS_SARIF=false
+
+echo "== FS_PATHS splitting: single, space, multiline, empty, whitespace-only (Bash 3.2) =="
+mp=$(newrepo multipaths)
+mkdir -p "$mp/a" "$mp/b"
+printf 'package a\nimport "testing"\nfunc TestA(t *testing.T) {}\n' > "$mp/a/a_test.go"
+printf 'package b\nfunc TestBroken( {\n' > "$mp/b/b_test.go"
+
+FS_FORMAT=json FS_SARIF=false FS_FAIL=false
+for tc in "single|./a|0" "space|./a ./b|6" "multiline|./a"$'\n'"./b|6"; do
+  name="${tc%%|*}"; rest="${tc#*|}"; paths="${rest%%|*}"; want="${rest#*|}"
+  FS_PATHS="$paths" step_in "$mp"
+  if [ "$step_status" != "$want" ]; then
+    echo "FAIL: FS_PATHS=$name exited $step_status, want $want"
+    fail=1
+  fi
+done
+for tc in "empty|" "whitespace|   "; do
+  name="${tc%%|*}"; paths="${tc#*|}"
+  FS_PATHS="$paths" step_in "$clean"
+  if [ "$step_status" != "0" ]; then
+    echo "FAIL: FS_PATHS=$name exited $step_status, want 0"
+    fail=1
+  fi
+done
+FS_PATHS="./..."
+
+echo "== demo-shop completes under Action default budget =="
+default_budget=$(awk '/^  budget:/{f=1} f && /default:/{gsub(/"/, "", $2); print $2; exit}' "$ROOT/action.yml")
+FS_PATHS="./..." FS_BUDGET="$default_budget" FS_TIMEOUT="10m" FS_FORMAT=json FS_SARIF=false FS_FAIL=false
+step_in "$ROOT/examples/demo-shop"
+demo_flakes=$(sed -n 's/^flakes=//p' "$GITHUB_OUTPUT")
+if [ "$step_status" != "0" ] || [ "$demo_flakes" != "3" ]; then
+  echo "FAIL: demo-shop under default Action budget ($default_budget) exited $step_status with flakes=$demo_flakes (want exit=0, flakes=3)"
+  fail=1
+fi
+
 if [ "$fail" = "0" ] && [ -n "${GFH_SMOKE_ARTIFACT_DIR:-}" ]; then
   mkdir -p "$GFH_SMOKE_ARTIFACT_DIR" && cp "$stage"/gfh_*.json "$GFH_SMOKE_ARTIFACT_DIR/" || exit 1
 fi

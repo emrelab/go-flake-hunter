@@ -69,7 +69,7 @@ jobs:
           set -uo pipefail
           pipeline_status=(0 0)
           "$RUNNER_TEMP/go-flake-hunter-bin/go-flake-hunter" hunt ./... \
-            --capsule-dir "$RUNNER_TEMP/capsules" --format markdown --budget 200 --timeout 10m | tee go-flake-hunter-report.md || pipeline_status=("${PIPESTATUS[@]}")
+            --capsule-dir "$RUNNER_TEMP/capsules" --format markdown --budget 1000 --timeout 10m | tee go-flake-hunter-report.md || pipeline_status=("${PIPESTATUS[@]}")
           shopt -s nullglob
           capsules=("$RUNNER_TEMP"/capsules/gfh_*.json)
           if [ "${#capsules[@]}" -gt 0 ]; then echo "capsules=true" >> "$GITHUB_OUTPUT"; fi

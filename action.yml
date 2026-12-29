@@ -20,7 +20,7 @@ inputs:
   budget:
     description: Total go test run budget
     required: false
-    default: "200"
+    default: "1000"
   timeout:
     description: Total time budget (Go duration), checked between runs
     required: false
@@ -140,8 +140,12 @@ runs:
       run: |
         set -euo pipefail
         cd "$GITHUB_ACTION_PATH"
-        go build -trimpath -o "$RUNNER_TEMP/bin/go-flake-hunter" ./cmd/go-flake-hunter
-        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        bin="$RUNNER_TEMP/bin"
+        exe="go-flake-hunter"
+        if [ "${RUNNER_OS:-}" = "Windows" ]; then exe="go-flake-hunter.exe"; fi
+        mkdir -p "$bin"
+        go build -trimpath -o "$bin/$exe" ./cmd/go-flake-hunter
+        echo "$bin" >> "$GITHUB_PATH"
 
     - name: hunt flakes
       id: hunt
@@ -161,24 +165,35 @@ runs:
         # other's files, so step A's summary and artifact could publish step B's
         # findings. The path is published as an output for the later steps.
         work=$(mktemp -d "$RUNNER_TEMP/gfh-run.XXXXXX") || { echo "could not create a report directory under $RUNNER_TEMP" >&2; exit 10; }
-        report="$work/report.$FS_FORMAT"
+        case "$FS_FORMAT" in
+          text|markdown|json|sarif) ext="$FS_FORMAT" ;;
+          *) ext="out" ;;
+        esac
+        report="$work/report.$ext"
         # Distinct from the report on purpose: with --format sarif the report
         # name would be "report.sarif" and the two writers would collide.
         sarif="$work/findings.sarif"
         store=$(mktemp -d "$RUNNER_TEMP/gfh-store.XXXXXX") || exit 10
         stage="$RUNNER_TEMP/capsules/${store##*/}"
-        args=(hunt $FS_PATHS --capsule-dir "$store" --format "$FS_FORMAT" --budget "$FS_BUDGET" --timeout "$FS_TIMEOUT")
+        set -f
+        # shellcheck disable=SC2086
+        set -- $FS_PATHS
+        set +f
+        if [ "$#" -eq 0 ]; then set -- ./...; fi
+        args=(hunt "$@" --capsule-dir "$store" --format "$FS_FORMAT" --budget "$FS_BUDGET" --timeout "$FS_TIMEOUT")
         [ "$FS_FAIL" = "true" ] && args+=(--fail-on-flake)
         # One hunt, two consumers: the report keeps its format, the SARIF
         # side file goes to code scanning. A second hunt would double the
         # budget for the same facts.
         if [ "$FS_SARIF" = "true" ]; then
           args+=(--sarif "$sarif")
-          echo "sarif=$sarif" >> "$GITHUB_OUTPUT"
         fi
 
         pipeline_status=(0 0)
         go-flake-hunter "${args[@]}" | tee "$report" || pipeline_status=("${PIPESTATUS[@]}")
+        if [ "$FS_SARIF" = "true" ] && [ -f "$sarif" ]; then
+          echo "sarif=$sarif" >> "$GITHUB_OUTPUT"
+        fi
         # A report the step could not write is not a successful run: the
         # published report path would point at a file that is empty or missing.
         if [ "${pipeline_status[1]}" -ne 0 ]; then

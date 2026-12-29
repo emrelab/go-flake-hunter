@@ -18,12 +18,10 @@ import (
 // and still bounds a pathological search; five minutes is the wall clock a
 // local hunt may lose before it feels stuck.
 //
-// These are the LOCAL defaults. The GitHub Action (`action.yml`) and the
-// `go-flake-hunter init` scaffold use 200 runs / 10m instead: a shared CI runner
-// pays for wall clock far more dearly than a laptop, so the two surfaces start
-// from different points on purpose. The divergence is stated in the README
-// ("Budget defaults differ by surface") — changing one side is a product
-// decision, not a tidy-up, so do not "align" these numbers silently.
+// These defaults match the GitHub Action (`action.yml`) and `go-flake-hunter init`
+// on run count (1000 runs — enough to finish Demo Shop's 203 runs without
+// hitting exit 4). Only the wall-clock ceiling differs: 5m locally vs 10m on
+// shared CI runners.
 const (
 	DefaultMaxRuns = 1000
 	DefaultMaxWall = 5 * time.Minute
