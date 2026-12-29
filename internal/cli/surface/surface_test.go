@@ -60,7 +60,7 @@ func TestHelpListsPlannedCommands(t *testing.T) {
 // error. If flag.ErrHelp fell into ExitCode, CI would get a 2 (usage error)
 // and be misled into thinking the command is broken.
 func TestSubcommandHelpExitsZero(t *testing.T) {
-	for _, name := range []string{"hunt", "compile", "repro", "replay", "explain", "init"} {
+	for _, name := range []string{"hunt", "compile", "repro", "replay", "explain", "init", "demo"} {
 		code, _, errOut := clitest.Run(name, "--help")
 		if code != domain.ExitOK {
 			t.Errorf("%s --help: code = %d, want %d", name, code, domain.ExitOK)

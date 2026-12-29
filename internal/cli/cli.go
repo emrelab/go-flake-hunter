@@ -220,5 +220,6 @@ func commands() []Command {
 		{Name: "explain", Summary: "render a capsule as a human-readable report", Run: explainCmd},
 		{Name: "init", Summary: "write a GitHub Actions workflow scaffold", Run: initCmd},
 		{Name: "doctor", Summary: "check Go, packages and write access without running tests", Run: doctorCmd},
+		{Name: "demo", Summary: "run a self-contained flaky-test walkthrough in a temp dir", Run: demoCmd},
 	}
 }

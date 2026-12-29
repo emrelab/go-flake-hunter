@@ -34,6 +34,9 @@ func commandHelp(fs *flag.FlagSet) {
 	case "doctor":
 		syntax = "[package...] [flags]"
 		examples = "doctor\ndoctor ./...\ndoctor ./internal/cache --format json"
+	case "demo":
+		syntax = "[flags]"
+		examples = "demo"
 	}
 	w := fs.Output()
 	for _, c := range commands() {
