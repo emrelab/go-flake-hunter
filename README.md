@@ -88,7 +88,7 @@ External services, clocks and databases are not controlled by the tool. Cross-pr
 ## Documentation and development
 
 - [Command and CI reference](docs/REFERENCE.md) · [TUI guide](docs/TUI.md) · [Architecture](docs/ARCHITECTURE.md)
-- [Real-world evidence](docs/real-world/README.md) · [Performance](docs/PERFORMANCE.md) · [Contributing](CONTRIBUTING.md)
+- [Real-world evidence](docs/real-world/README.md) · [Performance](docs/PERFORMANCE.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 ```sh
 make test    # go test -race ./...

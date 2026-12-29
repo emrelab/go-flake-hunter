@@ -973,7 +973,7 @@ Two rules keep the split from becoming a hiding place:
 
 The first end-to-end slice (through the `repeat` probe) already produced a usable product; every later probe plugged into working infrastructure instead of a layer cake of half-compiled types. Writing layer by layer (all types first, then the whole runner, then all probes) is the path that produces the "nothing works yet" feeling three weeks in — avoided on purpose.
 
-Remaining roadmap items live in the GitHub issue tracker, not in this document.
+See the [roadmap](../ROADMAP.md) for project priorities and GitHub Issues for individual tasks.
 
 ---
 
