@@ -28,8 +28,16 @@ const (
 )
 
 func tryFlock(f *os.File) (bool, error) {
+	return tryFlockFlags(f, lockfileExclusiveLock|lockfileFailImmediately)
+}
+
+func tryFlockShared(f *os.File) (bool, error) {
+	return tryFlockFlags(f, lockfileFailImmediately)
+}
+
+func tryFlockFlags(f *os.File, flags uintptr) (bool, error) {
 	var ov syscall.Overlapped
-	ok, _, err := procLockFileEx.Call(f.Fd(), lockfileExclusiveLock|lockfileFailImmediately,
+	ok, _, err := procLockFileEx.Call(f.Fd(), flags,
 		0, 1, 0, uintptr(unsafe.Pointer(&ov)))
 	if ok != 0 {
 		return true, nil

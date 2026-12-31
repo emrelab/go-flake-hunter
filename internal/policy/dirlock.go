@@ -124,11 +124,15 @@ func acquireFileLock(ctx context.Context, key string) (*os.File, error) {
 }
 
 func flockExclusive(ctx context.Context, f *os.File) error {
+	return flockWith(ctx, f, tryFlock)
+}
+
+func flockWith(ctx context.Context, f *os.File, tryFn func(*os.File) (bool, error)) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ok, err := tryFlock(f)
+		ok, err := tryFn(f)
 		if ok || err != nil {
 			return err
 		}
@@ -140,19 +144,32 @@ func flockExclusive(ctx context.Context, f *os.File) error {
 	}
 }
 
-// LockFile locks a stable cache lock file. Closing the handle releases ownership.
+// LockFile locks a stable cache lock file exclusively. Closing the handle releases ownership.
 // With wait=false, contention returns (nil, nil). Never unlink the lock file:
 // a waiter may already have the original inode open.
 func LockFile(ctx context.Context, path string, wait bool) (*os.File, error) {
+	return lockFileMode(ctx, path, wait, tryFlock)
+}
+
+// LockFileShared acquires a shared (reader) lock on a stable cache lock file.
+// Multiple concurrent runs — including a child test invoking go-flake-hunter
+// while its parent holds the same lease stripe — can share the stripe without
+// deadlocking, while an exclusive LockFile (used by cache pruning) is blocked
+// until every active reader closes its handle.
+func LockFileShared(ctx context.Context, path string, wait bool) (*os.File, error) {
+	return lockFileMode(ctx, path, wait, tryFlockShared)
+}
+
+func lockFileMode(ctx context.Context, path string, wait bool, tryFn func(*os.File) (bool, error)) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if wait {
-		err = flockExclusive(ctx, f)
+		err = flockWith(ctx, f, tryFn)
 	} else {
 		var ok bool
-		ok, err = tryFlock(f)
+		ok, err = tryFn(f)
 		if !ok && err == nil {
 			_ = f.Close()
 			return nil, nil

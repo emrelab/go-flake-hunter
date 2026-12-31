@@ -185,9 +185,10 @@ for code in $(awk '/^[[:space:]]*Exit[A-Za-z]+[[:space:]]*=/ {print $3}' interna
   grep -Fq "$cell" "$REFERENCE" || err "$REFERENCE is missing exit $code"
   grep -Fq "$cell" docs/ARCHITECTURE.md || err "architecture is missing exit $code"
 done
-series=$(git tag --list 'v[0-9]*' --sort=-version:refname | sed -n '1s/^v\([0-9]*\.[0-9]*\)\..*/\1.x/p')
+active_tag=${pending:-${latest:-}}
+series=$(printf '%s\n' "$active_tag" | sed -n 's/^v\([0-9]*\.[0-9]*\)\..*/\1.x/p')
 if [ -z "$series" ] || ! grep -Eq "^\| $series[[:space:]]+\| ✅" SECURITY.md; then
-  err "SECURITY.md must list the current release series as supported"
+  err "SECURITY.md must list the current release series (${series:-unknown}) as supported"
 fi
 if grep -E 'go-flake-hunter explain .*\*\.json' README.md; then
   err "explain requires one capsule"

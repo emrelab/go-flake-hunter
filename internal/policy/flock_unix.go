@@ -9,8 +9,16 @@ import (
 )
 
 func tryFlock(f *os.File) (bool, error) {
+	return tryFlockMode(f, syscall.LOCK_EX)
+}
+
+func tryFlockShared(f *os.File) (bool, error) {
+	return tryFlockMode(f, syscall.LOCK_SH)
+}
+
+func tryFlockMode(f *os.File, mode int) (bool, error) {
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}

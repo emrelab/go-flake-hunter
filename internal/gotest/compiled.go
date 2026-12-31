@@ -140,7 +140,10 @@ func (c *Compiled) Run(ctx context.Context, spec domain.RunSpec) (*domain.RunRes
 	}
 
 	// Keep this cache entry leased from before the build through process cleanup.
-	lease, err := policy.LockFile(ctx, binLockPath(bin), true)
+	// Same-package runs are already serialized by policy.Locked above; a shared
+	// stripe lease blocks pruneTestBinDir's exclusive lock without self-deadlocking
+	// when a nested child run hashes to the same .lease-XX bucket as its parent.
+	lease, err := policy.LockFileShared(ctx, binLockPath(bin), true)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

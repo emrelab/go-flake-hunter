@@ -18,10 +18,32 @@ import (
 	"github.com/emrelab/go-flake-hunter/internal/domain"
 )
 
+var (
+	hostGoEnvOnce  sync.Once
+	hostGoCacheDir string
+	hostGoPathDir  string
+)
+
 // isolatedCache points os.UserCacheDir at a throwaway directory, so the real
-// user cache is never measured or cleaned by a test.
+// user cache is never measured or cleaned by a test. Preserving GOCACHE and
+// GOPATH avoids rebuilding the Go standard library from cold cache on every
+// subprocess test run when HOME/XDG_CACHE_HOME/LocalAppData are redirected.
 func isolatedCache(t *testing.T) string {
 	t.Helper()
+	hostGoEnvOnce.Do(func() {
+		if out, err := exec.Command("go", "env", "GOCACHE").Output(); err == nil {
+			hostGoCacheDir = strings.TrimSpace(string(out))
+		}
+		if out, err := exec.Command("go", "env", "GOPATH").Output(); err == nil {
+			hostGoPathDir = strings.TrimSpace(string(out))
+		}
+	})
+	if hostGoCacheDir != "" {
+		t.Setenv("GOCACHE", hostGoCacheDir)
+	}
+	if hostGoPathDir != "" {
+		t.Setenv("GOPATH", hostGoPathDir)
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
@@ -323,5 +345,62 @@ func TestBinLeaseSurvivesOwnerDeath(t *testing.T) {
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Nested self-hunts can hash a child fixture into the same .lease-XX stripe the
+// parent test binary holds. Shared reader leases let parent and child proceed
+// concurrently while still blocking pruneTestBinDir's exclusive eviction lock
+// until every active reader closes its lease.
+func TestBinLeaseSharedAllowsNestedHoldersAndBlocksPruner(t *testing.T) {
+	root := isolatedCache(t)
+	parentBin := filepath.Join(root, "10aa.test")
+	childBin := filepath.Join(root, "20aa.test")
+	if binLockPath(parentBin) != binLockPath(childBin) {
+		t.Fatalf("expected colliding lease stripe: %q vs %q", binLockPath(parentBin), binLockPath(childBin))
+	}
+	staleSameStripe := cacheEntry(t, root, "30aa.test", maxTestBinaryCacheBytes+1, 2*time.Hour)
+	staleOtherStripe := cacheEntry(t, root, "30bb.test", maxTestBinaryCacheBytes+1, 3*time.Hour)
+
+	parentLease, err := policy.LockFileShared(t.Context(), binLockPath(parentBin), true)
+	if err != nil {
+		t.Fatalf("parent shared lease: %v", err)
+	}
+	defer func() { _ = parentLease.Close() }()
+
+	childCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	childLease, err := policy.LockFileShared(childCtx, binLockPath(childBin), true)
+	if err != nil {
+		t.Fatalf("nested child shared lease deadlocked on parent stripe: %v", err)
+	}
+	defer func() { _ = childLease.Close() }()
+
+	// Pruning while both readers hold .lease-aa must evict the unheld .lease-bb
+	// entry and keep the active .lease-aa entry intact.
+	pruneTestBinDir(root, parentBin)
+	if _, err := os.Stat(staleOtherStripe); !os.IsNotExist(err) {
+		t.Fatalf("unheld stripe entry should be evicted: %v", err)
+	}
+	if _, err := os.Stat(staleSameStripe); err != nil {
+		t.Fatalf("active shared-lease stripe entry was evicted while both readers held it: %v", err)
+	}
+
+	// Closing only one reader must still keep the stripe protected.
+	if err := parentLease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pruneTestBinDir(root, parentBin)
+	if _, err := os.Stat(staleSameStripe); err != nil {
+		t.Fatalf("active shared-lease stripe entry was evicted while child reader still held it: %v", err)
+	}
+
+	// Once the last reader closes its lease, pruning can acquire LOCK_EX and evict.
+	if err := childLease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pruneTestBinDir(root, parentBin)
+	if _, err := os.Stat(staleSameStripe); !os.IsNotExist(err) {
+		t.Fatalf("entry survived pruning after all shared leases closed: %v", err)
 	}
 }

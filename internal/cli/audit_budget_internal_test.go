@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -237,6 +238,20 @@ func TestHuntParallelIsolatedTimeoutReturnsIncomplete(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: runs real go test")
 	}
+	if out, err := exec.Command("go", "env", "GOCACHE").Output(); err == nil {
+		if v := strings.TrimSpace(string(out)); v != "" {
+			t.Setenv("GOCACHE", v)
+		}
+	}
+	if out, err := exec.Command("go", "env", "GOPATH").Output(); err == nil {
+		if v := strings.TrimSpace(string(out)); v != "" {
+			t.Setenv("GOPATH", v)
+		}
+	}
+	cacheHome := t.TempDir()
+	t.Setenv("HOME", cacheHome)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(cacheHome, ".cache"))
+	t.Setenv("LocalAppData", filepath.Join(cacheHome, "AppData"))
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module ptimeout\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatal(err)
